@@ -7,6 +7,8 @@ myenv/
 # Project folders
 docs/
 data/
+logs/
+client_frames/
 # Secrets
 .env
 *.egg-info/
