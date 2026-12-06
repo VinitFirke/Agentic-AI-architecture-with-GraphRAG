@@ -9,3 +9,4 @@ docs/
 data/
 # Secrets
 .env
+*.egg-info/
