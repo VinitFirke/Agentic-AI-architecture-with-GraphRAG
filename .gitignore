@@ -9,6 +9,7 @@ docs/
 data/
 logs/
 client_frames/
+models/
 # Secrets
 .env
 *.egg-info/

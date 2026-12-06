@@ -7,9 +7,10 @@ name = "assembly-assistant"
 version = "0.0.1"
 requires-python = ">=3.11"
 dependencies = [
-    "opencv-python",
+    "opencv-contrib-python",  # same cv2 as opencv-python + extras; mediapipe needs it
     "numpy",
     "pyrealsense2",
+    "mediapipe",
 ]
 
 [tool.setuptools.packages.find]
