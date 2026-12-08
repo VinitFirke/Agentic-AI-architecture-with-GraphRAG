@@ -7,8 +7,12 @@ myenv/
 # Project folders
 docs/
 data/
+logs/
+client_frames/
+models/
 # Secrets
 .env
+*.egg-info/
 
 # Local Archify checkout (CI fetches its own pinned copy)
 archify/
