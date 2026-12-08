@@ -13,3 +13,6 @@ models/
 # Secrets
 .env
 *.egg-info/
+
+# Local Archify checkout (CI fetches its own pinned copy)
+archify/
