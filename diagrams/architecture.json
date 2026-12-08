@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Assembly Assistant station: live hand tracking",
+    "subtitle": "Features 01-02: RealSense D435 colour stream, MediaPipe hand skeletons, FPS counter",
+    "output": "architecture.html",
+    "quality_profile": "standard",
+    "feedback_links": false
+  },
+  "layout": { "mode": "auto" },
+  "components": [
+    {
+      "id": "camera",
+      "type": "external",
+      "label": "RealSense D435",
+      "sublabel": "USB 3 colour camera",
+      "explanation": "app.start_camera() opens a pyrealsense2 pipeline with one BGR colour stream (1280x720 at 30 fps by default; optional serial number in config)."
+    },
+    {
+      "id": "app",
+      "type": "backend",
+      "label": "Station app",
+      "sublabel": "station/app.py",
+      "tag": "main loop",
+      "emphasis": true,
+      "explanation": "Loads the hand model first, then starts the camera. Each loop: wait for a frame, skip it unless its timestamp rises, detect hands, draw them and the FPS, show the image."
+    },
+    {
+      "id": "config",
+      "type": "backend",
+      "label": "Settings",
+      "sublabel": "station/config.py",
+      "explanation": "Plain constants: camera stream, model path, detection thresholds, colours, window name and quit key. Only app.py imports it and passes values on."
+    },
+    {
+      "id": "tracker",
+      "type": "backend",
+      "label": "HandTracker",
+      "sublabel": "hands/landmarker.py",
+      "tag": "MediaPipe",
+      "explanation": "The only module that imports MediaPipe. Runs the Hand Landmarker in VIDEO mode and returns up to 2 Hand records (label, score, 21 points)."
+    },
+    {
+      "id": "model",
+      "type": "database",
+      "label": "hand_landmarker.task",
+      "sublabel": "models/mediapipe/",
+      "explanation": "MediaPipe model file on disk. If it is missing, the app prints the download command and exits with code 1 before the camera starts."
+    },
+    {
+      "id": "overlays",
+      "type": "backend",
+      "label": "Overlays",
+      "sublabel": "ui/overlays.py",
+      "explanation": "draw_hands() draws the 21 bones, the points and the Left/Right label onto the image in place. draw_text() writes outlined text."
+    },
+    {
+      "id": "panels",
+      "type": "backend",
+      "label": "FPS panel",
+      "sublabel": "ui/panels.py",
+      "explanation": "FpsCounter.tick() returns smoothed frames per second; draw_fps() writes it with overlays.draw_text()."
+    },
+    {
+      "id": "window",
+      "type": "frontend",
+      "label": "OpenCV window",
+      "sublabel": "cv2.imshow",
+      "explanation": "Shows the annotated image. Pressing q or closing the window ends the loop."
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "Python process: assembly_assistant.station",
+      "wraps": ["app", "config", "tracker", "overlays", "panels"]
+    }
+  ],
+  "connections": [
+    { "id": "frames", "from": "camera", "to": "app", "label": "BGR frames", "variant": "emphasis" },
+    { "id": "settings", "from": "config", "to": "app", "label": "settings" },
+    { "id": "detect", "from": "app", "to": "tracker", "label": "frame + timestamp", "variant": "emphasis" },
+    { "id": "hands", "from": "tracker", "to": "app", "label": "list[Hand]", "variant": "emphasis" },
+    { "id": "load-model", "from": "model", "to": "tracker", "label": "load at start" },
+    { "id": "draw-hands", "from": "app", "to": "overlays", "label": "draw_hands" },
+    { "id": "draw-fps", "from": "app", "to": "panels", "label": "tick, draw_fps" },
+    { "id": "text", "from": "panels", "to": "overlays", "label": "draw_text" },
+    { "id": "show", "from": "app", "to": "window", "label": "annotated image", "variant": "emphasis" },
+    { "id": "quit", "from": "window", "to": "app", "label": "q / close", "variant": "dashed" }
+  ]
+}
