@@ -9,3 +9,6 @@ docs/
 data/
 # Secrets
 .env
+
+# Local Archify checkout (CI fetches its own pinned copy)
+archify/

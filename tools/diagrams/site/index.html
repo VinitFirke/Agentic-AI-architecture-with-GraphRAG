@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Assembly Assistant · UML and architecture by branch</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9; --panel: #ffffff; --fg: #1f2937; --muted: #6b7280;
+    --line: #e5e7eb; --accent: #0f766e; --accent-fg: #ffffff;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0f1115; --panel: #171a21; --fg: #e5e7eb; --muted: #9ca3af;
+            --line: #2a2f3a; --accent: #2dd4bf; --accent-fg: #04201d; }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { display: flex; flex-direction: column; background: var(--bg); color: var(--fg);
+         font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px;
+           padding: 12px 20px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  label { color: var(--muted); display: flex; align-items: center; gap: 8px; }
+  select { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line);
+           border-radius: 6px; padding: 6px 8px; min-width: 240px; }
+  .tabs { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .tabs button { font: inherit; border: 0; padding: 6px 14px; background: transparent;
+                 color: var(--fg); cursor: pointer; }
+  .tabs button + button { border-left: 1px solid var(--line); }
+  .tabs button[aria-pressed="true"] { background: var(--accent); color: var(--accent-fg); }
+  .meta { color: var(--muted); margin-left: auto; display: flex; gap: 14px; flex-wrap: wrap; }
+  .meta a { color: inherit; }
+  .archived { color: #b45309; font-weight: 600; }
+  iframe { flex: 1; width: 100%; border: 0; background: var(--bg); }
+  .error { padding: 40px; text-align: center; color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Assembly Assistant</h1>
+  <label>Branch <select id="branch" aria-label="Branch"></select></label>
+  <div class="tabs" role="group" aria-label="Diagram">
+    <button type="button" data-view="uml" aria-pressed="true">UML</button>
+    <button type="button" data-view="architecture" aria-pressed="false">Architecture</button>
+  </div>
+  <div class="meta">
+    <span id="state"></span>
+    <span id="commit"></span>
+    <a id="open" href="#" target="_blank" rel="noopener">Open full page</a>
+  </div>
+</header>
+<iframe id="frame" title="Diagram"></iframe>
+<script>
+(async () => {
+  const select = document.getElementById("branch");
+  const frame = document.getElementById("frame");
+  const buttons = [...document.querySelectorAll(".tabs button")];
+  let manifest;
+  try {
+    const response = await fetch("branches.json", { cache: "no-store" });
+    manifest = await response.json();
+  } catch (err) {
+    frame.replaceWith(Object.assign(document.createElement("p"),
+      { className: "error", textContent: "Could not load branches.json." }));
+    return;
+  }
+  const branches = manifest.branches;
+  const groups = { active: "Active branches", archived: "Archived (deleted on GitHub)" };
+  for (const [status, label] of Object.entries(groups)) {
+    const members = branches.filter((b) => b.status === status);
+    if (!members.length) continue;
+    const group = document.createElement("optgroup");
+    group.label = label;
+    for (const b of members) group.append(new Option(b.name, b.name));
+    select.append(group);
+  }
+
+  function readHash() {
+    const params = new URLSearchParams(location.hash.slice(1));
+    const fallback = branches.find((b) => b.name === manifest.default_branch) || branches[0];
+    const branch = branches.find((b) => b.name === params.get("branch")) || fallback;
+    const view = params.get("view") === "architecture" ? "architecture" : "uml";
+    return { branch, view };
+  }
+
+  function show() {
+    const { branch, view } = readHash();
+    if (!branch) return;
+    select.value = branch.name;
+    for (const b of buttons) b.setAttribute("aria-pressed", String(b.dataset.view === view));
+    const url = `branches/${branch.slug}/${view}.html`;
+    if (frame.getAttribute("src") !== url) frame.setAttribute("src", url);
+    document.getElementById("open").href = url;
+    const state = document.getElementById("state");
+    state.textContent = branch.status === "archived" ? "archived branch" : "";
+    state.className = branch.status === "archived" ? "archived" : "";
+    const commit = document.getElementById("commit");
+    commit.textContent = "";
+    const short = branch.sha.slice(0, 7);
+    const built = `built ${branch.built_at.replace("T", " ").replace("Z", " UTC")}`;
+    if (manifest.repo_url) {
+      const link = Object.assign(document.createElement("a"),
+        { href: `${manifest.repo_url}/commit/${branch.sha}`, textContent: short,
+          target: "_blank", rel: "noopener" });
+      commit.append("commit ", link, ` · ${built}`);
+    } else {
+      commit.textContent = `commit ${short} · ${built}`;
+    }
+  }
+
+  function go(changes) {
+    const current = readHash();
+    const next = { branch: current.branch.name, view: current.view, ...changes };
+    location.hash = new URLSearchParams(next).toString();
+  }
+
+  select.addEventListener("change", () => go({ branch: select.value }));
+  for (const b of buttons) b.addEventListener("click", () => go({ view: b.dataset.view }));
+  window.addEventListener("hashchange", show);
+  show();
+})();
+</script>
+</body>
+</html>

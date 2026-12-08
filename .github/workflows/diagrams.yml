@@ -1,0 +1,92 @@
+name: Diagrams
+
+# Rebuilds the UML and architecture diagrams of every branch and publishes
+# them to the gh-pages branch (GitHub Pages). See tools/diagrams/.
+on:
+  push:
+    branches-ignore: [gh-pages]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: diagrams
+  cancel-in-progress: false
+
+env:
+  ARCHIFY_REPO: https://github.com/tt-a1i/archify.git
+  ARCHIFY_SHA: 6aeebd3978c23270b33016d14f48c72a313a2f04 # Archify 3.3.5
+  ARCHIFY_UPDATE_CHECK_DISABLED: "1"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # all branches, as origin/*
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Fetch Archify at the pinned commit
+        run: |
+          git init -q "$RUNNER_TEMP/archify"
+          git -C "$RUNNER_TEMP/archify" fetch -q --depth 1 "$ARCHIFY_REPO" "$ARCHIFY_SHA"
+          git -C "$RUNNER_TEMP/archify" checkout -q FETCH_HEAD
+
+      - name: Warn if code changed without the architecture diagram
+        if: github.event_name == 'push'
+        env:
+          BEFORE: ${{ github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [[ "$BEFORE" =~ ^0+$ ]]; then
+            BEFORE=$(git merge-base "origin/$DEFAULT_BRANCH" "$GITHUB_SHA" || true)
+          fi
+          if [ -z "$BEFORE" ] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            echo "No earlier commit to compare with; skipping the check."
+            exit 0
+          fi
+          changed=$(git diff --name-only "$BEFORE" "$GITHUB_SHA")
+          if grep -qE '^src/.*\.py$' <<<"$changed" \
+             && ! grep -qx 'diagrams/architecture.json' <<<"$changed"; then
+            echo "::warning title=Architecture diagram::Python code under src/ changed but" \
+                 "diagrams/architecture.json did not. Update it if components or their" \
+                 "connections changed (the UML updates itself)."
+          fi
+
+      - name: Load the published site (keeps archived branches)
+        run: |
+          mkdir -p "$RUNNER_TEMP/site"
+          if git rev-parse -q --verify origin/gh-pages >/dev/null; then
+            git archive origin/gh-pages | tar -x -C "$RUNNER_TEMP/site"
+          fi
+
+      - name: Build diagrams for all branches
+        run: >
+          python -I tools/diagrams/build_site.py
+          --repo .
+          --archify "$RUNNER_TEMP/archify"
+          --site "$RUNNER_TEMP/site"
+          --repo-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          --default-branch "${{ github.event.repository.default_branch }}"
+
+      - name: Publish to gh-pages
+        run: |
+          # One fresh commit each time, so old diagram versions don't pile up in history.
+          cd "$RUNNER_TEMP/site"
+          git init -q -b gh-pages
+          git add -A
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -q -m "Diagrams for ${GITHUB_REF_NAME} @ ${GITHUB_SHA::7}"
+          cd "$GITHUB_WORKSPACE"
+          git fetch -q "$RUNNER_TEMP/site" "+gh-pages:refs/heads/gh-pages-build"
+          git push --force origin gh-pages-build:gh-pages
