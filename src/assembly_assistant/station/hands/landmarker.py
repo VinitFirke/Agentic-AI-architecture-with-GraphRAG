@@ -3,7 +3,6 @@
 This is the only module that imports MediaPipe (architecture section 11.1).
 """
 
-from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
@@ -12,14 +11,11 @@ import numpy as np
 from mediapipe.tasks.python import BaseOptions
 from mediapipe.tasks.python.vision import HandLandmarker, HandLandmarkerOptions, RunningMode
 
+from assembly_assistant.station.hands.types import Hand
+
+__all__ = ["Hand", "HandTracker"]
+
 _SWAP = {"Left": "Right", "Right": "Left"}
-
-
-@dataclass(frozen=True)
-class Hand:
-    label: str  # "Left" or "Right"
-    score: float  # handedness confidence, 0 to 1
-    points: list[tuple[float, float]]  # 21 (x, y), each 0 to 1 relative to the image size
 
 
 class HandTracker:

@@ -2,8 +2,8 @@
   "schema_version": 1,
   "diagram_type": "architecture",
   "meta": {
-    "title": "Assembly Assistant station: live hand tracking",
-    "subtitle": "Features 01-02: RealSense D435 colour stream, MediaPipe hand skeletons, FPS counter",
+    "title": "Assembly Assistant: hand tracking and VLM action recognition",
+    "subtitle": "Features 01-02: local station app (camera, MediaPipe, FPS). Feature 04: laptop client + kiserver action server (MediaPipe, motion gate, Qwen3-VL via Ollama, JSONL latency log)",
     "output": "architecture.html",
     "quality_profile": "standard",
     "feedback_links": false
@@ -68,6 +68,67 @@
       "label": "OpenCV window",
       "sublabel": "cv2.imshow",
       "explanation": "Shows the annotated image. Pressing q or closing the window ends the loop."
+    },
+    {
+      "id": "client",
+      "type": "frontend",
+      "label": "Remote client",
+      "sublabel": "station/remote_client.py",
+      "tag": "laptop",
+      "emphasis": true,
+      "explanation": "Feature 04 laptop entry. Streams 640x480 JPEG frames with frame id and camera time stamp, shows the frame of the newest result with skeleton, action label, VLM ms and round trip. Keys g / l toggle the gate and the landmark text."
+    },
+    {
+      "id": "wire",
+      "type": "backend",
+      "label": "Wire format",
+      "sublabel": "wire.py",
+      "explanation": "Shared message format: binary frame = length + JSON header + JPEG; JSON messages state, frame, action, toggle; Hand to/from dict."
+    },
+    {
+      "id": "server",
+      "type": "backend",
+      "label": "Action server",
+      "sublabel": "server/action_app.py",
+      "tag": "kiserver",
+      "emphasis": true,
+      "explanation": "WebSocket server on 127.0.0.1:8766, one laptop at a time. Per frame: decode, HandTracker.detect, MotionGate.update, send hands back. A VLM worker runs one call at a time with the newest frame while the gate is open (or always if the gate is off), plus a final call at gate close."
+    },
+    {
+      "id": "gate",
+      "type": "backend",
+      "label": "MotionGate",
+      "sublabel": "server/gate.py",
+      "explanation": "Hand speed from wrist + fingertips. Opens after 3 fast frames, closes after 10 still frames. Ring buffer gives the 'before' frame 300 ms before the open."
+    },
+    {
+      "id": "motiontext",
+      "type": "backend",
+      "label": "Motion text",
+      "sublabel": "server/motion_text.py",
+      "explanation": "Turns the skeleton change (before vs now) into short text: wrist shift, grip change, hand turn. Added to the prompt when the landmark text switch is on."
+    },
+    {
+      "id": "vlm",
+      "type": "backend",
+      "label": "ActionVLM",
+      "sublabel": "server/vlm.py",
+      "tag": "LangChain",
+      "explanation": "The only module that imports LangChain. ChatOllama with a JSON-schema enum answer (pick_up, push, place, rotate, none), two images per call, empty think block so the thinking model answers at once. Returns label and Ollama timings."
+    },
+    {
+      "id": "ollama",
+      "type": "external",
+      "label": "Ollama",
+      "sublabel": "qwen3-vl:2b on H100",
+      "explanation": "Ollama 0.40 on kiserver at 127.0.0.1:11434, model qwen3-vl:2b (Q4_K_M), kept loaded with keep_alive."
+    },
+    {
+      "id": "log",
+      "type": "database",
+      "label": "Latency log",
+      "sublabel": "logs/vlm_actions_*.jsonl",
+      "explanation": "server/latency_log.py writes one JSON line per event: run_start, warmup, connect, toggle, gate, call (latency_ms + Ollama prefill/decode times), disconnect, run_end."
     }
   ],
   "boundaries": [
@@ -75,6 +136,11 @@
       "kind": "region",
       "label": "Python process: assembly_assistant.station",
       "wraps": ["app", "config", "tracker", "overlays", "panels"]
+    },
+    {
+      "kind": "region",
+      "label": "kiserver: assembly_assistant.server",
+      "wraps": ["server", "gate", "motiontext", "vlm", "log"]
     }
   ],
   "connections": [
@@ -87,6 +153,18 @@
     { "id": "draw-fps", "from": "app", "to": "panels", "label": "tick, draw_fps" },
     { "id": "text", "from": "panels", "to": "overlays", "label": "draw_text" },
     { "id": "show", "from": "app", "to": "window", "label": "annotated image", "variant": "emphasis" },
-    { "id": "quit", "from": "window", "to": "app", "label": "q / close", "variant": "dashed" }
+    { "id": "quit", "from": "window", "to": "app", "label": "q / close", "variant": "dashed" },
+    { "id": "client-frames", "from": "camera", "to": "client", "label": "640x480 frames", "variant": "emphasis" },
+    { "id": "client-wire", "from": "client", "to": "wire", "label": "pack_frame" },
+    { "id": "upload", "from": "client", "to": "server", "label": "JPEG via SSH tunnel", "variant": "emphasis" },
+    { "id": "results", "from": "server", "to": "client", "label": "hands, gate, action, ms", "variant": "emphasis" },
+    { "id": "server-detect", "from": "server", "to": "tracker", "label": "detect" },
+    { "id": "server-gate", "from": "server", "to": "gate", "label": "update" },
+    { "id": "server-text", "from": "server", "to": "motiontext", "label": "describe_motion" },
+    { "id": "server-vlm", "from": "server", "to": "vlm", "label": "before + now JPEG", "variant": "emphasis" },
+    { "id": "vlm-ollama", "from": "vlm", "to": "ollama", "label": "ChatOllama", "variant": "emphasis" },
+    { "id": "server-log", "from": "server", "to": "log", "label": "JSON lines" },
+    { "id": "client-draw", "from": "client", "to": "overlays", "label": "draw_hands" },
+    { "id": "client-show", "from": "client", "to": "window", "label": "annotated frame" }
   ]
 }

@@ -1,7 +1,8 @@
-"""Text panels on the window: FPS counter."""
+"""Text panels on the window: FPS counter, action label, status lines."""
 
 import time
 
+import cv2
 import numpy as np
 
 from assembly_assistant.station.ui.overlays import draw_text
@@ -32,3 +33,18 @@ class FpsCounter:
 
 def draw_fps(image: np.ndarray, fps: float, color: tuple[int, int, int]) -> None:
     draw_text(image, f"FPS: {fps:4.1f}", (10, 30), color)
+
+
+def draw_lines(image: np.ndarray, lines: list[str], color: tuple[int, int, int]) -> None:
+    """Text lines in the bottom left corner, the last line at the bottom."""
+    height = image.shape[0]
+    for row, line in enumerate(reversed(lines)):
+        draw_text(image, line, (10, height - 12 - row * 26), color, scale=0.6)
+
+
+def draw_action_label(image: np.ndarray, label: str, color: tuple[int, int, int]) -> None:
+    """The recognized action, large, at the top center."""
+    font, scale, thickness = cv2.FONT_HERSHEY_SIMPLEX, 1.3, 3
+    (text_width, _), _ = cv2.getTextSize(label, font, scale, thickness)
+    x = max((image.shape[1] - text_width) // 2, 0)
+    draw_text(image, label, (x, 45), color, scale=scale)

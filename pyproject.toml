@@ -11,6 +11,15 @@ dependencies = [
     "numpy",
     "pyrealsense2",
     "mediapipe",
+    "websockets",  # feature 04: laptop <-> kiserver
+]
+
+[project.optional-dependencies]
+# Only on kiserver: the VLM adapter (server/vlm.py)
+server = [
+    "langchain-core",
+    "langchain-ollama",
+    "pydantic",
 ]
 
 [tool.setuptools.packages.find]
