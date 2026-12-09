@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "command": "deliver",
+  "status": "pending",
+  "receiptId": "17ee6ed3-41ae-41d0-856e-a82f8193a316",
+  "input": "/tmp/tmpf91tvvzl/work/uml.json",
+  "output": "/home/runner/work/_temp/site/branches/vlm_raw_action/uml.html"
+}

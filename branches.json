@@ -1,0 +1,70 @@
+{
+  "repo_url": "https://github.com/VinitFirke/Agentic-AI-architecture-with-GraphRAG",
+  "default_branch": "main",
+  "generated_at": "2026-12-09T13:12:19Z",
+  "branches": [
+    {
+      "name": "main",
+      "slug": "main",
+      "sha": "97f6f76bdab0e258994fa2ba6aa8aaba7b8780c5",
+      "status": "active",
+      "uml": "ok",
+      "architecture": "ok",
+      "built_at": "2026-12-09T13:12:19Z"
+    },
+    {
+      "name": "adding_camera_feature",
+      "slug": "adding_camera_feature",
+      "sha": "962f18d68f05285001e32029912047b2263e8f11",
+      "status": "active",
+      "uml": "ok",
+      "architecture": "placeholder",
+      "built_at": "2026-12-09T13:12:19Z"
+    },
+    {
+      "name": "adding_hand_landmarks_feature",
+      "slug": "adding_hand_landmarks_feature",
+      "sha": "3513f20553418a4b2aeee8aaafc5c52021b2563a",
+      "status": "active",
+      "uml": "ok",
+      "architecture": "ok",
+      "built_at": "2026-12-09T13:12:19Z"
+    },
+    {
+      "name": "archify",
+      "slug": "archify",
+      "sha": "4c281150bca203960c31d40860444bd140d19063",
+      "status": "active",
+      "uml": "placeholder",
+      "architecture": "placeholder",
+      "built_at": "2026-12-09T13:12:19Z"
+    },
+    {
+      "name": "features",
+      "slug": "features",
+      "sha": "962f18d68f05285001e32029912047b2263e8f11",
+      "status": "active",
+      "uml": "ok",
+      "architecture": "placeholder",
+      "built_at": "2026-12-09T13:12:19Z"
+    },
+    {
+      "name": "vlm_action_recognition",
+      "slug": "vlm_action_recognition",
+      "sha": "df6151de534183f5c2c25067c1163be638e1f218",
+      "status": "active",
+      "uml": "error",
+      "architecture": "ok",
+      "built_at": "2026-12-09T13:12:19Z"
+    },
+    {
+      "name": "vlm_raw_action",
+      "slug": "vlm_raw_action",
+      "sha": "46d72453387870d0cc5181a94d44faff05436d62",
+      "status": "active",
+      "uml": "error",
+      "architecture": "ok",
+      "built_at": "2026-12-09T13:12:19Z"
+    }
+  ]
+}
