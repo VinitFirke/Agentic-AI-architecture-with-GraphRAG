@@ -9,10 +9,10 @@ from typing import Any
 
 
 class LatencyLog:
-    def __init__(self, log_dir: Path) -> None:
+    def __init__(self, log_dir: Path, prefix: str = "vlm_actions") -> None:
         log_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        self.path = log_dir / f"vlm_actions_{stamp}.jsonl"
+        self.path = log_dir / f"{prefix}_{stamp}.jsonl"
         self._file = self.path.open("a", encoding="utf-8")
         self.calls = 0
 

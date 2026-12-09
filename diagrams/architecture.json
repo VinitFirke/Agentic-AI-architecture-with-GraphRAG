@@ -3,7 +3,7 @@
   "diagram_type": "architecture",
   "meta": {
     "title": "Assembly Assistant: hand tracking and VLM action recognition",
-    "subtitle": "Features 01-02: local station app (camera, MediaPipe, FPS). Feature 04: laptop client + kiserver action server (MediaPipe, motion gate, Qwen3-VL via Ollama, JSONL latency log)",
+    "subtitle": "Features 01-02: local station app (camera, MediaPipe, FPS). Feature 04: laptop client + kiserver action server (MediaPipe, motion gate, Qwen3-VL via Ollama, JSONL latency log). Feature 05: raw client + raw action server (no MediaPipe, 12 frames of the last 4 s per call, key frames saved)",
     "output": "architecture.html",
     "quality_profile": "standard",
     "feedback_links": false
@@ -58,9 +58,9 @@
     {
       "id": "panels",
       "type": "backend",
-      "label": "FPS panel",
+      "label": "Panels",
       "sublabel": "ui/panels.py",
-      "explanation": "FpsCounter.tick() returns smoothed frames per second; draw_fps() writes it with overlays.draw_text()."
+      "explanation": "FpsCounter.tick() returns smoothed frames per second; draw_fps(), draw_lines() and draw_action_label() (optional scale) write text with overlays.draw_text()."
     },
     {
       "id": "window",
@@ -83,7 +83,7 @@
       "type": "backend",
       "label": "Wire format",
       "sublabel": "wire.py",
-      "explanation": "Shared message format: binary frame = length + JSON header + JPEG; JSON messages state, frame, action, toggle; Hand to/from dict."
+      "explanation": "Shared message format: binary frame = length + JSON header + JPEG; JSON messages state, frame, action, toggle; Hand to/from dict. Feature 05 adds message and key_frames to the action message."
     },
     {
       "id": "server",
@@ -114,7 +114,7 @@
       "label": "ActionVLM",
       "sublabel": "server/vlm.py",
       "tag": "LangChain",
-      "explanation": "The only module that imports LangChain. ChatOllama with a JSON-schema enum answer (pick_up, push, place, rotate, none), two images per call, empty think block so the thinking model answers at once. Returns label and Ollama timings."
+      "explanation": "The only module that imports LangChain. ChatOllama with a JSON-schema enum answer (pick_up, push, place, rotate, none), two images per call, empty think block so the thinking model answers at once. Returns label and Ollama timings. Feature 05 adds ClipVLM in the same module."
     },
     {
       "id": "ollama",
@@ -127,8 +127,41 @@
       "id": "log",
       "type": "database",
       "label": "Latency log",
-      "sublabel": "logs/vlm_actions_*.jsonl",
-      "explanation": "server/latency_log.py writes one JSON line per event: run_start, warmup, connect, toggle, gate, call (latency_ms + Ollama prefill/decode times), disconnect, run_end."
+      "sublabel": "logs/{vlm,raw}_actions_*.jsonl",
+      "explanation": "server/latency_log.py writes one JSON line per event: run_start, warmup, connect, toggle, gate, call (latency_ms + Ollama prefill/decode times), disconnect, run_end. File prefix vlm_actions (feature 04) or raw_actions (feature 05)."
+    },
+    {
+      "id": "raw_client",
+      "type": "frontend",
+      "label": "Raw client",
+      "sublabel": "station/raw_client.py",
+      "tag": "laptop",
+      "emphasis": true,
+      "explanation": "Feature 05 laptop entry. Sends every 640x480 JPEG frame, shows the live image, the last action sentence (kept until the next action) and one line about the last call. Reuses start_camera, connect_to_server and window_closed from remote_client.py. Key q only."
+    },
+    {
+      "id": "raw_server",
+      "type": "backend",
+      "label": "Raw action server",
+      "sublabel": "server/raw_action_app.py",
+      "tag": "kiserver",
+      "emphasis": true,
+      "explanation": "WebSocket server on 127.0.0.1:8766 (same port as feature 04, run one at a time), one laptop. Keeps all frames of the last 4 s (120 or fewer). A VLM worker runs back-to-back calls with every 10th frame (12 frames). For an action it saves the key frames and sends the sentence to the laptop."
+    },
+    {
+      "id": "clipvlm",
+      "type": "backend",
+      "label": "ClipVLM",
+      "sublabel": "server/vlm.py",
+      "tag": "LangChain",
+      "explanation": "classify_clip(frames): 'Frame k:' + image for each frame, JSON-schema answer {action, key_frames}, num_ctx 16384, empty think block. Keeps key frames 1..N, sorted, 10 or fewer; none = empty list."
+    },
+    {
+      "id": "keyframes",
+      "type": "database",
+      "label": "Key frames",
+      "sublabel": "logs/raw_actions_*/call_*/",
+      "explanation": "One folder per call with an action (never for none): the original 640x480 JPEGs of the key frames, k01_frame001234.jpg ..."
     }
   ],
   "boundaries": [
@@ -140,7 +173,7 @@
     {
       "kind": "region",
       "label": "kiserver: assembly_assistant.server",
-      "wraps": ["server", "gate", "motiontext", "vlm", "log"]
+      "wraps": ["server", "gate", "motiontext", "vlm", "log", "raw_server", "clipvlm", "keyframes"]
     }
   ],
   "connections": [
@@ -164,7 +197,19 @@
     { "id": "server-vlm", "from": "server", "to": "vlm", "label": "before + now JPEG", "variant": "emphasis" },
     { "id": "vlm-ollama", "from": "vlm", "to": "ollama", "label": "ChatOllama", "variant": "emphasis" },
     { "id": "server-log", "from": "server", "to": "log", "label": "JSON lines" },
-    { "id": "client-draw", "from": "client", "to": "overlays", "label": "draw_hands" },
-    { "id": "client-show", "from": "client", "to": "window", "label": "annotated frame" }
+    { "id": "client-draw", "from": "client", "to": "overlays", "label": "draw_hands", "fromSide": "right", "toSide": "top" },
+    { "id": "client-show", "from": "client", "to": "window", "label": "annotated frame" },
+    { "id": "raw-client-frames", "from": "camera", "to": "raw_client", "label": "640x480 frames", "variant": "emphasis" },
+    { "id": "raw-client-wire", "from": "raw_client", "to": "wire", "label": "pack_frame" },
+    { "id": "raw-client-reuse", "from": "raw_client", "to": "client", "label": "reuses", "variant": "dashed" },
+    { "id": "raw-upload", "from": "raw_client", "to": "raw_server", "label": "every JPEG via SSH tunnel", "variant": "emphasis" },
+    { "id": "raw-results", "from": "raw_server", "to": "raw_client", "label": "action sentence, key frames", "variant": "emphasis" },
+    { "id": "raw-server-reuse", "from": "raw_server", "to": "server", "label": "git_version, config_values", "variant": "dashed" },
+    { "id": "raw-server-vlm", "from": "raw_server", "to": "clipvlm", "label": "12 JPEG frames", "variant": "emphasis" },
+    { "id": "clipvlm-ollama", "from": "clipvlm", "to": "ollama", "label": "ChatOllama, num_ctx 16384", "variant": "emphasis" },
+    { "id": "raw-server-keyframes", "from": "raw_server", "to": "keyframes", "label": "save key JPEGs" },
+    { "id": "raw-server-log", "from": "raw_server", "to": "log", "label": "JSON lines" },
+    { "id": "raw-client-panels", "from": "raw_client", "to": "panels", "label": "draw_action_label, draw_lines" },
+    { "id": "raw-client-show", "from": "raw_client", "to": "window", "label": "live frame + sentence" }
   ]
 }

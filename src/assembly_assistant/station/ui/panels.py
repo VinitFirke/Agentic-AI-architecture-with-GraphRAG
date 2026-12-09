@@ -42,9 +42,11 @@ def draw_lines(image: np.ndarray, lines: list[str], color: tuple[int, int, int])
         draw_text(image, line, (10, height - 12 - row * 26), color, scale=0.6)
 
 
-def draw_action_label(image: np.ndarray, label: str, color: tuple[int, int, int]) -> None:
+def draw_action_label(
+    image: np.ndarray, label: str, color: tuple[int, int, int], scale: float = 1.3
+) -> None:
     """The recognized action, large, at the top center."""
-    font, scale, thickness = cv2.FONT_HERSHEY_SIMPLEX, 1.3, 3
+    font, thickness = cv2.FONT_HERSHEY_SIMPLEX, 3
     (text_width, _), _ = cv2.getTextSize(label, font, scale, thickness)
     x = max((image.shape[1] - text_width) // 2, 0)
     draw_text(image, label, (x, 45), color, scale=scale)
