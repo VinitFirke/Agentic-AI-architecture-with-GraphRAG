@@ -1,4 +1,7 @@
-"""Video action server (feature 06): Qwen3.5-9B on vLLM sees the newest seconds as one video.
+"""Video action server (features 06, 07): Qwen3.5-9B on vLLM sees the newest seconds as one video.
+
+Feature 07: finished actions are sampled (stratified reservoir); when the laptop disconnects,
+an evaluation report with frames and frame ablation is written to logs/eval_<time>/.
 
 Run with:  python -m assembly_assistant.server.video_action_app
 First start vLLM (scripts/serve_vllm.sh) in its own terminal.
@@ -11,21 +14,26 @@ import asyncio
 import json
 import subprocess
 import sys
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
 
 import cv2
 import numpy as np
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
+from assembly_assistant.evaluation.report import Sample, build_report
+from assembly_assistant.evaluation.reservoir import Offer, StratifiedReservoir
 from assembly_assistant.server import config
 from assembly_assistant.server.latency_log import LatencyLog
 from assembly_assistant.server.motion import MotionDetector
 from assembly_assistant.server.sampler import Frame, frame_count, sample_uniform
 from assembly_assistant.server.smoother import LabelSmoother, Segment
-from assembly_assistant.server.vlm import VideoVLM
+from assembly_assistant.server.vlm import VideoVLM, VlmCall
 from assembly_assistant.wire import unpack_frame
 
 LOG_PREFIX = "video_actions"
@@ -39,16 +47,34 @@ class Sampling:
     window_s: int
 
 
+@dataclass
+class RecentCall:
+    """A call that can still become the deciding call or a majority call of an action."""
+
+    call_id: int
+    frames: list[Frame]
+    fps: int
+    window_s: int
+    call: VlmCall
+    voted: bool
+
+
 class Session:
     """One connected laptop: two tasks (receive frames + motion check, VLM worker)."""
 
     def __init__(
-        self, ws: ServerConnection, vlm: VideoVLM, log: LatencyLog, sampling: Sampling
+        self,
+        ws: ServerConnection,
+        vlm: VideoVLM,
+        log: LatencyLog,
+        sampling: Sampling,
+        run_info: dict,
     ) -> None:
         self.ws = ws
         self.vlm = vlm
         self.log = log
         self.sampling = sampling
+        self.run_info = run_info  # model, versions, git: for the report
         self.motion = MotionDetector(
             width=config.MOTION_WIDTH,
             height=config.MOTION_HEIGHT,
@@ -58,7 +84,24 @@ class Session:
             on_frames=config.MOTION_ON_FRAMES,
             off_ms=config.MOTION_OFF_MS,
         )
-        self.smoother = LabelSmoother(calls=config.SMOOTH_CALLS, majority=config.SMOOTH_MAJORITY)
+        self.smoother = LabelSmoother(
+            calls=config.SMOOTH_CALLS,
+            majority=config.SMOOTH_MAJORITY,
+            min_confidence=config.MIN_ACTION_CONFIDENCE,
+        )
+        # Feature 07: sampling for the report
+        self.reservoir: StratifiedReservoir[Sample] = StratifiedReservoir(
+            config.SAMPLES_PER_LABEL, config.SAMPLE_SEED
+        )
+        # The last SMOOTH_CALLS voting calls: the deciding call and the majority are among them
+        self.recent_calls: deque[RecentCall] = deque(maxlen=config.SMOOTH_CALLS)
+        self.open_sample: Sample | None = None  # frames and calls of the action shown now
+        self.call_rows: list[dict] = []  # one row per call, for the report summary
+        self.segments: list[Segment] = []
+        self.started = time.time()
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        self.report_dir = config.LOG_DIR / f"eval_{stamp}"
+        self.last_frame_id = 0
         self.buffer: deque[Frame] = deque()
         self.motion_on = asyncio.Event()
         self.new_frame = asyncio.Event()
@@ -86,9 +129,8 @@ class Session:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            segment = self.smoother.reset(time.time())
-            if segment is not None:
-                self.log_segment(segment)
+            self.finish_segment(self.smoother.reset(time.time(), self.last_frame_id))
+            self.start_report()
 
     async def send(self, message: dict) -> None:
         async with self.send_lock:
@@ -101,6 +143,7 @@ class Session:
                 "sample_fps": self.sampling.sample_fps,
                 "window_s": self.sampling.window_s,
                 "model": self.vlm.model,
+                "report_dir": project_path(self.report_dir),
             }
         )
 
@@ -124,6 +167,7 @@ class Session:
             if ts_ms <= self.last_ts_ms:
                 continue
             self.last_ts_ms = ts_ms
+            self.last_frame_id = frame_id
             self.frames_in += 1
             self.buffer.append(Frame(frame_id, ts_ms, jpeg))
             while self.buffer and self.buffer[0].ts_ms < ts_ms - config.BUFFER_MS:
@@ -145,16 +189,18 @@ class Session:
         self.motion_epoch += 1
         self.log.write("motion_on", frame_id=frame_id, changed=round(self.motion.changed, 4))
         self.motion_on.set()
+        # Starts "time to decision"; nothing is shown at motion on, so nothing ends here.
+        self.smoother.reset(time.time(), frame_id)
         await self.send_display(None)
 
     async def on_motion_stop(self, frame_id: int) -> None:
         self.motion_epoch += 1
         self.motion_on.clear()
         self.log.write("motion_off", frame_id=frame_id)
-        segment = self.smoother.reset(time.time())
-        if segment is not None:
-            self.log_segment(segment)
+        segment = self.smoother.reset(time.time(), frame_id)
+        offer = self.finish_segment(segment)
         await self.send_display(segment)
+        await self.send_sample(segment, offer)
 
     async def handle_text(self, message: str) -> None:
         """{"type": "set", "sample_fps": 8} or {"type": "set", "window_s": 2}."""
@@ -199,9 +245,34 @@ class Session:
         )
         # A call that ends after motion stopped (or stopped and started again) does not count.
         stale = epoch != self.motion_epoch or not self.motion_on.is_set()
-        segment = None
+        voted, segment, offer = False, None, None
         if not stale:
-            segment = self.smoother.add(call.action, call.object, call.confidence, time.time())
+            voted, segment = self.smoother.add(
+                call.action,
+                call.object,
+                call.confidence,
+                time.time(),
+                call_id=call_id,
+                frame_id=self.last_frame_id,
+            )
+            if voted:  # same calls as the smoother's last SMOOTH_CALLS votes
+                self.recent_calls.append(RecentCall(call_id, frames, fps, window_s, call, voted))
+            offer = self.finish_segment(segment)  # the action that ended, before a new one opens
+            opened = self.smoother.open_segment
+            if opened is not None and opened.deciding_call_id == call_id:
+                self.open_sample = self.make_sample(opened)
+        self.call_rows.append(
+            {
+                "call_id": call_id,
+                "action": call.action,
+                "confidence": call.confidence,
+                "voted": voted,
+                "stale": stale,
+                "latency_ms": call.latency_ms,
+                "sample_fps": fps,
+                "window_s": window_s,
+            }
+        )
 
         display = self.smoother.display
         self.log.write(
@@ -213,11 +284,10 @@ class Session:
             frame_ids=[frame.frame_id for frame in frames],
             span_ms=round(frames[-1].ts_ms - frames[0].ts_ms, 1),
             stale=stale,
+            voted=voted,
             shown=display.action,
             **call.as_dict(),
         )
-        if segment is not None:
-            self.log_segment(segment)
         if call.action == "error":
             print(f"VLM error: {call.error}", file=sys.stderr)
 
@@ -230,10 +300,99 @@ class Session:
                 "confidence": call.confidence,
                 "latency_ms": round(call.latency_ms, 1),
                 "num_frames": len(frames),
+                "voted": voted,
             }
         )
         if not stale:
             await self.send_display(segment)
+            await self.send_sample(segment, offer)
+
+    def make_sample(self, segment: Segment) -> Sample:
+        """Frames of the deciding call and the majority calls of the action that just opened."""
+        by_id = {recent.call_id: recent for recent in self.recent_calls}
+        deciding = by_id[segment.deciding_call_id]
+        majority = [
+            {
+                "call_id": call_id,
+                "action": by_id[call_id].call.action,
+                "confidence": by_id[call_id].call.confidence,
+                "voted": by_id[call_id].voted,
+            }
+            for call_id in sorted(segment.majority_call_ids)
+            if call_id in by_id
+        ]
+        return Sample(
+            segment=segment,
+            frames=deciding.frames,
+            fps=deciding.fps,
+            window_s=deciding.window_s,
+            deciding={"call_id": deciding.call_id, **deciding.call.as_dict()},
+            majority=majority,
+        )
+
+    def finish_segment(self, segment: Segment | None) -> Offer[Sample] | None:
+        """Log a finished action and offer it to the reservoir of its label."""
+        if segment is None:
+            return None
+        self.segments.append(segment)
+        self.log_segment(segment)
+        sample, self.open_sample = self.open_sample, None
+        if sample is None or sample.segment is not segment:
+            return None  # cannot happen: every action opens with a sample
+        offer = self.reservoir.offer(segment.action, sample)
+        if offer.kept:
+            replaced = offer.replaced.segment.start if offer.replaced else None
+            self.log.write(
+                "sampled",
+                action=segment.action,
+                start=segment.start,
+                slot=offer.slot,
+                replaced_start=replaced,
+            )
+        return offer
+
+    async def send_sample(self, segment: Segment | None, offer: Offer[Sample] | None) -> None:
+        if segment is None or offer is None or not offer.kept:
+            return
+        await self.send(
+            {
+                "type": "sample",
+                "action": segment.action,
+                "start": segment.start,
+                "slot": offer.slot,
+                "replaced_start": offer.replaced.segment.start if offer.replaced else None,
+            }
+        )
+
+    def start_report(self) -> None:
+        """Build the report in a thread: the frame ablation takes some seconds per sample."""
+        info = {
+            **self.run_info,
+            "started": self.started,
+            "ended": time.time(),
+            "seed": self.reservoir.seed,
+            "log": project_path(self.log.path),
+            "config": config_values(),
+        }
+        samples, counts = self.reservoir.samples(), self.reservoir.counts()
+        segments, calls = list(self.segments), list(self.call_rows)
+        self.log.write(
+            "report",
+            path=str(self.report_dir / "report.md"),
+            samples=sum(len(items) for items in samples.values()),
+        )
+        print(f"Building the report in {self.report_dir} ...")
+
+        def work() -> None:
+            try:
+                path = build_report(
+                    self.report_dir, samples, counts, segments, calls, info, self.vlm
+                )
+                print(f"Report written: {path}")
+            except Exception as err:  # never crash the server for the report
+                print(f"Report failed: {type(err).__name__}: {err}", file=sys.stderr)
+
+        threading.Thread(target=work, name="report").start()
 
     def log_segment(self, segment: Segment) -> None:
         self.log.write("segment", **segment.as_dict())
@@ -241,6 +400,14 @@ class Session:
             f"{time.strftime('%H:%M:%S', time.localtime(segment.start))} {segment.action} "
             f"{segment.object} {segment.confidence:.0%} {segment.duration_s:.1f} s"
         )
+
+
+def project_path(path: Path) -> str:
+    """Path relative to the repository root, if it is inside it."""
+    try:
+        return str(path.relative_to(config.PROJECT_ROOT))
+    except ValueError:
+        return str(path)
 
 
 def git_version() -> str:
@@ -297,7 +464,7 @@ def warm_up(vlm: VideoVLM, log: LatencyLog) -> bool:
     return True
 
 
-async def serve_forever(vlm: VideoVLM, log: LatencyLog) -> None:
+async def serve_forever(vlm: VideoVLM, log: LatencyLog, run_info: dict) -> None:
     sampling = Sampling(config.SAMPLE_FPS, config.WINDOW_S)
     busy = False
 
@@ -307,7 +474,7 @@ async def serve_forever(vlm: VideoVLM, log: LatencyLog) -> None:
             await ws.close(1013, "another laptop is connected")
             return
         busy = True
-        session = Session(ws, vlm, log, sampling)
+        session = Session(ws, vlm, log, sampling, run_info)
         print(f"Laptop connected: {ws.remote_address}")
         log.write("connect", remote=str(ws.remote_address))
         try:
@@ -335,11 +502,12 @@ def main() -> None:
     vlm = make_vlm()
     log = LatencyLog(config.LOG_DIR, prefix=LOG_PREFIX)
     print(f"Log file: {log.path}")
-    log.write("run_start", **vlm.describe(), git=git_version(), config=config_values())
+    run_info = {**vlm.describe(), "git": git_version()}
+    log.write("run_start", **run_info, config=config_values())
     try:
         if not warm_up(vlm, log):
             sys.exit(1)
-        asyncio.run(serve_forever(vlm, log))
+        asyncio.run(serve_forever(vlm, log, run_info))
     except KeyboardInterrupt:
         pass
     finally:

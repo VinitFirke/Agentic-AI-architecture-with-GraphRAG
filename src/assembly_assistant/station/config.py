@@ -1,4 +1,4 @@
-"""Station settings (features 01, 02 and 06).
+"""Station settings (features 01, 02, 06 and 07).
 
 Plain constants, no logic. Later these values move to configs/station.yaml.
 """
@@ -50,3 +50,4 @@ JPEG_QUALITY = 80  # 0 to 100
 # HISTORY_LEN), so laptop and server use the same values.
 FPS_KEY = "f"  # VLM sampling fps: next value of FPS_CHOICES (2 / 4 / 8)
 WINDOW_KEY = "w"  # VLM window: next value of WINDOW_CHOICES (2 / 3 / 4 s)
+SAMPLE_BANNER_S = 3.0  # how long "SAMPLED for report" stays on screen (feature 07)

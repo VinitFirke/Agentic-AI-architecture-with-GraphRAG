@@ -1,12 +1,19 @@
-"""Build an Archify class-diagram JSON from the Python source of one checkout.
+"""Build Archify class-diagram JSONs from the Python source of one checkout.
+
+One diagram per part of the package: one per subpackage (server, station), and the
+modules directly in the package (wire.py) join TOP_LEVEL_PART. One diagram for all
+code does not fit: Archify allows 13 rows of 3 boxes. A box of another part that a
+part uses is drawn in a last row, marked "other UML", without its members.
 
 The code is parsed with `ast`, never imported, so no project dependency
 (RealSense, MediaPipe, OpenCV) has to be installed.
 
 Usage:
-    python -I tools/diagrams/build_uml.py <repo-root> <output.json> [--title-suffix TEXT]
+    python -I tools/diagrams/build_uml.py <repo-root> <output-dir> [--title-suffix TEXT]
+    (writes <output-dir>/uml_<part>.json)
 
-Exit codes: 0 written, 3 no package found (the caller shows a placeholder).
+Exit codes: 0 written, 1 a part does not fit, 3 no package found (the caller shows a
+placeholder).
 """
 
 from __future__ import annotations
@@ -24,6 +31,12 @@ COLUMNS = 3  # Archify advice for class diagrams: at most 3 columns, add rows in
 MAX_ROWS = 13  # rows 0..12 allowed by the class schema
 CONSTANT = re.compile(r"^_?[A-Z][A-Z0-9_]*$")
 NO_PACKAGE_EXIT = 3
+TOO_BIG_EXIT = 1
+TOP_LEVEL_PART = "station"  # modules directly in the package (wire.py) join this part
+
+
+class TooManyRows(ValueError):
+    """A part needs more rows than Archify allows."""
 
 
 @dataclass
@@ -262,32 +275,50 @@ def relationships(modules: list[Module]) -> list[dict]:
     return result
 
 
-def place(modules: list[Module]) -> list[dict]:
-    """One block of rows per subpackage; each module is followed by its classes."""
+def part_of(module: Module) -> str:
+    parts = module.dotted.split(".")
+    return parts[1] if len(parts) > 2 else TOP_LEVEL_PART
+
+
+def type_item(box: Box, row: int, col: int, members: bool = True) -> dict:
+    item = {"id": box.id, "label": box.label, "kind": "class", "sublabel": box.sublabel}
+    item["row"], item["col"] = row, col
+    if members and box.attributes:
+        item["attributes"] = box.attributes
+    if members and box.methods:
+        item["methods"] = box.methods
+    return item
+
+
+def place(part: str, modules: list[Module], foreign: list[Box], foreign_part: dict) -> list[dict]:
+    """One block of rows per subpackage; each module is followed by its classes.
+
+    The boxes of other parts that this part uses come last, without members.
+    """
     types, row = [], 0
     groups: dict[str, list[Module]] = {}
     for m in modules:
         groups.setdefault(m.group, []).append(m)
-    for group in groups.values():
-        boxes = [b for m in group for b in [m.box, *m.classes]]
+    blocks = [[b for m in group for b in [m.box, *m.classes]] for group in groups.values()]
+    for boxes in blocks:
         for i, box in enumerate(boxes):
-            item = {"id": box.id, "label": box.label, "kind": "class", "sublabel": box.sublabel}
-            item["row"], item["col"] = row + i // COLUMNS, i % COLUMNS
-            if box.attributes:
-                item["attributes"] = box.attributes
-            if box.methods:
-                item["methods"] = box.methods
-            types.append(item)
+            types.append(type_item(box, row + i // COLUMNS, i % COLUMNS))
         row += (len(boxes) + COLUMNS - 1) // COLUMNS
+    for i, box in enumerate(foreign):
+        item = type_item(box, row + i // COLUMNS, i % COLUMNS, members=False)
+        item["sublabel"] = f"{box.sublabel} · other UML: {foreign_part[box.id]}"
+        types.append(item)
+    row += (len(foreign) + COLUMNS - 1) // COLUMNS
     if row > MAX_ROWS:
-        raise SystemExit(
-            f"UML needs {row} rows but Archify allows {MAX_ROWS}. "
-            "Split the diagram per subpackage in build_uml.py."
+        raise TooManyRows(
+            f"UML part '{part}' needs {row} rows but Archify allows {MAX_ROWS}. "
+            "Split this part further in build_uml.py (see part_of)."
         )
     return types
 
 
-def build(repo_root: Path, title_suffix: str) -> dict | None:
+def build(repo_root: Path, title_suffix: str) -> dict[str, dict] | None:
+    """Part name -> class diagram. None if the package has no code. Raises TooManyRows."""
     package_root = repo_root / "src" / PACKAGE
     if not package_root.is_dir():
         return None
@@ -297,38 +328,75 @@ def build(repo_root: Path, title_suffix: str) -> dict | None:
     if not modules:
         return None
     modules.sort(key=lambda m: (m.group.count("."), m.group, m.dotted))
-    title = "assembly_assistant: modules and classes"
-    if title_suffix:
-        title += f" ({title_suffix})"
-    return {
-        "schema_version": 1,
-        "diagram_type": "class",
-        "meta": {
-            "title": title,
-            "subtitle": "Generated from the source code. Module boxes list functions and "
-            "constants; class boxes list attributes and methods.",
-            "output": "uml.html",
-            "quality_profile": "standard",
-            "feedback_links": False,
-        },
-        "layout": {"mode": "grid"},
-        "types": place(modules),
-        "relationships": relationships(modules),
-    }
+
+    all_edges = relationships(modules)  # over all parts, so edges between parts are found
+    boxes = {b.id: b for m in modules for b in [m.box, *m.classes]}
+    box_part = {b.id: part_of(m) for m in modules for b in [m.box, *m.classes]}
+    parts: dict[str, list[Module]] = {}
+    for m in modules:
+        parts.setdefault(part_of(m), []).append(m)
+
+    diagrams = {}
+    for part in sorted(parts):
+        ids = {b.id for m in parts[part] for b in [m.box, *m.classes]}
+        # A box of another part gets one edge only (it is there for context, and more ends
+        # on one side would overlap).
+        edges, foreign = [], []
+        for edge in all_edges:
+            if edge["from"] not in ids:
+                continue
+            if edge["to"] not in ids:
+                if edge["to"] in foreign:
+                    continue
+                foreign.append(edge["to"])
+            edges.append(dict(edge))
+        for i, edge in enumerate(edges):
+            edge["id"] = f"rel_{i}"
+        title = f"{PACKAGE}.{part}: modules and classes"
+        if part == TOP_LEVEL_PART:
+            title = f"{PACKAGE}.{part} (+ top-level modules): modules and classes"
+        if title_suffix:
+            title += f" ({title_suffix})"
+        types = place(part, parts[part], [boxes[i] for i in foreign], box_part)
+        diagrams[part] = {
+            "schema_version": 1,
+            "diagram_type": "class",
+            "meta": {
+                "title": title,
+                "subtitle": "Generated from the source code. Module boxes list functions and "
+                "constants; class boxes list attributes and methods. Boxes marked 'other UML' "
+                "belong to another part and are shown only because this part uses them.",
+                "output": f"uml_{part}.html",
+                "quality_profile": "standard",
+                "feedback_links": False,
+            },
+            "layout": {"mode": "grid"},
+            "types": types,
+            "relationships": edges,
+        }
+    return diagrams
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("repo_root", type=Path)
-    parser.add_argument("output", type=Path)
+    parser.add_argument("output_dir", type=Path)
     parser.add_argument("--title-suffix", default="")
     args = parser.parse_args()
 
-    diagram = build(args.repo_root, args.title_suffix)
-    if diagram is None:
+    try:
+        diagrams = build(args.repo_root, args.title_suffix)
+    except TooManyRows as err:
+        print(err, file=sys.stderr)
+        return TOO_BIG_EXIT
+    if diagrams is None:
         print(f"No Python code in src/{PACKAGE} under {args.repo_root}", file=sys.stderr)
         return NO_PACKAGE_EXIT
-    args.output.write_text(json.dumps(diagram, indent=2) + "\n", encoding="utf-8")
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    for part, diagram in diagrams.items():
+        path = args.output_dir / f"uml_{part}.json"
+        path.write_text(json.dumps(diagram, indent=2) + "\n", encoding="utf-8")
+        print(path)
     return 0
 
 

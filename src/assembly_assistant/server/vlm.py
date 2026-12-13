@@ -23,6 +23,7 @@ from pydantic import BaseModel
 from assembly_assistant.server.prompts import PROMPT_VERSION, SYSTEM_PROMPT, USER_TEXT
 
 Action = Literal["pick_up", "place", "push", "rotate", "none"]
+ACTION_LABELS: tuple[str, ...] = ("pick_up", "place", "push", "rotate", "none")
 ObjectKind = Literal["cube", "cylinder", "rectangular_block", "unknown"]
 
 
@@ -43,6 +44,8 @@ class VlmCall:
     output_tokens: int | None = None
     raw_text: str = ""
     error: str | None = None
+    # Probability of each label at the action token, from the top logprobs (feature 07)
+    label_probs: dict[str, float] | None = None
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -109,16 +112,18 @@ class VideoVLM:
         raw_text = str(raw.content) if raw is not None else ""
         usage = (raw.usage_metadata or {}) if raw is not None else {}
         logprobs = (raw.response_metadata.get("logprobs") or {}) if raw is not None else {}
+        confidence, label_probs = action_probs(raw_text, logprobs.get("content") or [])
         return VlmCall(
             action=parsed.action if parsed is not None else "unknown",
             object=parsed.object if parsed is not None else "unknown",
-            confidence=action_confidence(raw_text, logprobs.get("content") or []),
+            confidence=confidence,
             parse_ok=parsed is not None,
             latency_ms=round(latency_ms, 2),
             prompt_tokens=usage.get("input_tokens"),
             output_tokens=usage.get("output_tokens"),
             raw_text=raw_text,
             error=str(result["parsing_error"]) if result.get("parsing_error") else None,
+            label_probs=label_probs,
         )
 
     def describe(self) -> dict:
@@ -150,24 +155,36 @@ def video_data_url(frames: list[bytes]) -> str:
     return "data:video/jpeg;base64," + parts
 
 
-def action_confidence(raw_text: str, tokens: list[dict]) -> float | None:
-    """exp(logprob) of the token in which the action value starts. None if not found."""
+def action_probs(raw_text: str, tokens: list[dict]) -> tuple[float | None, dict[str, float] | None]:
+    """Confidence and label probabilities at the token in which the action value starts.
+
+    confidence = exp(logprob) of that token. label_probs: each top-logprob alternative of that
+    token that starts exactly one label (e.g. "pick" -> pick_up). (None, None) if not found.
+    """
     key = raw_text.find('"action"')
     if key < 0:
-        return None
+        return None, None
     colon = raw_text.find(":", key)
     quote = raw_text.find('"', colon + 1) if colon >= 0 else -1
     if quote < 0:
-        return None
+        return None, None
     value_start = quote + 1  # first character of the label
 
     position = 0
     for token in tokens:
         text = token.get("token", "")
         if position + len(text) > value_start:
-            return round(math.exp(token["logprob"]), 4)
+            offset = value_start - position  # label characters start here in this token
+            probs: dict[str, float] = {}
+            for alt in token.get("top_logprobs") or []:
+                prefix = alt.get("token", "")[offset:]
+                labels = [label for label in ACTION_LABELS if prefix and label.startswith(prefix)]
+                if len(labels) == 1:
+                    probs[labels[0]] = probs.get(labels[0], 0.0) + math.exp(alt["logprob"])
+            probs = {label: round(p, 4) for label, p in probs.items()}
+            return round(math.exp(token["logprob"]), 4), probs or None
         position += len(text)
-    return None
+    return None, None
 
 
 def _get_json(url: str) -> dict:

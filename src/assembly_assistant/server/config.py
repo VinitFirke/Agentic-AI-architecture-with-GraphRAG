@@ -1,4 +1,4 @@
-"""Server settings for feature 06 (video action recognition on kiserver).
+"""Server settings for features 06 and 07 (video action recognition on kiserver, report).
 
 Plain constants, no logic.
 """
@@ -16,7 +16,9 @@ VLM_MODEL = "Qwen/Qwen3.5-9B"
 VLM_TEMPERATURE = 0.0
 VLM_TIMEOUT_S = 30.0
 VLM_MAX_TOKENS = 32  # the JSON answer needs about 15 tokens
-VLM_TOP_LOGPROBS = 5  # alternatives per output token, in the log
+# Alternatives per output token. 5 = all 5 labels at the action token (the JSON rule allows only
+# these 5), so the report gets the probability of every label (feature 07).
+VLM_TOP_LOGPROBS = 5
 
 # Sampling: uniform, fixed fps over the newest window (server/sampler.py).
 # fps x window frames per call; the keys f and w on the laptop switch them live.
@@ -39,6 +41,19 @@ MOTION_OFF_MS = 800  # no moving frame for this long switches motion off
 SMOOTH_CALLS = 3  # shown label = majority of the last SMOOTH_CALLS calls
 SMOOTH_MAJORITY = 2  # calls with the same label for a majority
 HISTORY_LEN = 8  # finished actions shown on the laptop
+# An answer pick_up / place / push / rotate below this confidence does not vote (it is
+# ignored; the label on screen stays). A none answer always votes. 0 = every answer votes.
+MIN_ACTION_CONFIDENCE = 0.70
+
+# Evaluation report (feature 07, evaluation/reservoir.py + evaluation/report.py), written to
+# logs/eval_<time>/ when the laptop disconnects
+SAMPLES_PER_LABEL = 3  # stratified reservoir sampling: up to 3 finished actions per label
+SAMPLE_SEED: int | None = None  # None = new seed from the clock (written in the report)
+ABLATION_ENABLED = True  # hide one frame pair at a time and ask the VLM again
+ABLATION_FILL = 128  # gray value of a hidden frame
+ABLATION_MARK_TOP = 2  # frame pairs with the largest confidence drop get a red border
+REPORT_COLUMNS = 4  # frames per row in the grid image
+REPORT_TILE_WIDTH = 320  # width of one frame in the grid image (height keeps the aspect)
 
 # Log (logs/ is in .gitignore)
 LOG_DIR = PROJECT_ROOT / "logs"

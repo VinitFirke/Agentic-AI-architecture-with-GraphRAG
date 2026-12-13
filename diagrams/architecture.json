@@ -3,7 +3,7 @@
   "diagram_type": "architecture",
   "meta": {
     "title": "Assembly Assistant: hand tracking and video action recognition",
-    "subtitle": "Features 01-02: local station app (camera, MediaPipe, FPS). Feature 06: laptop video client + kiserver video action server (pixel motion check, uniform fps sampling, one video per call to Qwen3.5-9B on vLLM, majority-of-3 label, history, JSONL log)",
+    "subtitle": "Features 01-02: local station app (camera, MediaPipe, FPS). Feature 06: laptop video client + kiserver video action server (pixel motion check, uniform fps sampling, one video per call to Qwen3.5-9B on vLLM, majority-of-3 label, history, JSONL log). Feature 07: confidence threshold, stratified reservoir sampling of finished actions, evaluation report with frame ablation",
     "output": "architecture.html",
     "quality_profile": "standard",
     "feedback_links": false
@@ -81,7 +81,7 @@
       "type": "database",
       "label": "Latency log",
       "sublabel": "logs/video_actions_*.jsonl",
-      "explanation": "server/latency_log.py writes one JSON line per event: run_start (vLLM version, prompt version, git, config), warmup, connect, set, motion_on, motion_off, call (fps, window, frame ids, action, object, confidence, latency, tokens, stale, shown label), segment, disconnect, run_end."
+      "explanation": "server/latency_log.py writes one JSON line per event: run_start (vLLM version, prompt version, git, config), warmup, connect, set, motion_on, motion_off, call (fps, window, frame ids, action, object, confidence, label_probs, voted, latency, tokens, stale, shown label), segment, sampled, report, disconnect, run_end."
     },
     {
       "id": "video_client",
@@ -90,7 +90,7 @@
       "sublabel": "station/video_client.py",
       "tag": "laptop",
       "emphasis": true,
-      "explanation": "Feature 06 laptop entry. Starts the D435 at 640x480, sends every frame as JPEG, draws the stable label (e.g. PUSH - cube 82%) or PAUSE, the history of finished actions, and a status line (motion, last call, fps x window, raw answer). Keys: q quit, f fps 2/4/8, w window 2/3/4 s (choices from server/config.py)."
+      "explanation": "Laptop entry. Starts the D435 at 640x480, sends every frame as JPEG, draws the stable label (e.g. PUSH - cube 82%) or PAUSE, the history of finished actions (* = in the report sample), a 3 s banner 'SAMPLED for report', and two status lines (fps x window; motion, last call, raw answer, 'below 70%'). Keys: q quit, f fps 2/4/8, w window 2/3/4 s (choices from server/config.py)."
     },
     {
       "id": "video_server",
@@ -99,7 +99,7 @@
       "sublabel": "server/video_action_app.py",
       "tag": "kiserver",
       "emphasis": true,
-      "explanation": "WebSocket server on 127.0.0.1:8766, one laptop at a time. Keeps the last 4 s of frames and runs the motion check on each frame. While motion is on, a VLM worker runs back-to-back calls with the newest window; motion off = PAUSE and no calls. Sends state, call and display messages; warm-up call at start."
+      "explanation": "WebSocket server on 127.0.0.1:8766, one laptop at a time. Keeps the last 4 s of frames and runs the motion check on each frame. While motion is on, a VLM worker runs back-to-back calls with the newest window; motion off = PAUSE and no calls. Keeps the deciding call's frames of the shown action, offers each finished action to the reservoir, sends state, call, display and sample messages, and starts the report when the laptop leaves."
     },
     {
       "id": "motion",
@@ -120,7 +120,7 @@
       "type": "backend",
       "label": "LabelSmoother",
       "sublabel": "server/smoother.py",
-      "explanation": "Shown label = the label of 2 or more of the last 3 calls (else it stays); none = PAUSE; reset at motion off. A shown action that ends becomes a Segment (action, object, confidence, start, end) for the history."
+      "explanation": "Shown label = the label of 2 or more of the last 3 voting calls (else it stays); action answers below MIN_ACTION_CONFIDENCE (0.70) do not vote, none always votes; none = PAUSE; reset at motion on/off. A finished action becomes a Segment with its deciding call, majority calls, calls and time to decision."
     },
     {
       "id": "videovlm",
@@ -128,7 +128,7 @@
       "label": "VideoVLM",
       "sublabel": "server/vlm.py",
       "tag": "LangChain",
-      "explanation": "The only module that imports LangChain. ChatOpenAI with a JSON-schema answer {action, object}; the frames go as one video (data:video/jpeg;base64,...) with the fps in media_io_kwargs. Confidence = probability of the action token from the logprobs. Errors never crash the server."
+      "explanation": "The only module that imports LangChain. ChatOpenAI with a JSON-schema answer {action, object}; the frames go as one video (data:video/jpeg;base64,...) with the fps in media_io_kwargs. Confidence = probability of the action token; label_probs = probability of all 5 labels from the top-5 logprobs. Errors never crash the server."
     },
     {
       "id": "prompts",
@@ -143,6 +143,20 @@
       "label": "vLLM",
       "sublabel": "Qwen3.5-9B on H100",
       "explanation": "vLLM 0.35 on kiserver at 127.0.0.1:8020 (OpenAI-compatible API), started by hand with scripts/serve_vllm.sh: thinking off, every sent frame kept, per-request fps, processed logprobs."
+    },
+    {
+      "id": "reservoir",
+      "type": "backend",
+      "label": "Reservoir",
+      "sublabel": "evaluation/reservoir.py",
+      "explanation": "Stratified reservoir sampling: one stratum per shown label, Algorithm R (Vitter 1985) with k = 3 per label and a seed. offer() returns whether the action is kept, its slot and the action it replaced."
+    },
+    {
+      "id": "report",
+      "type": "backend",
+      "label": "Report",
+      "sublabel": "evaluation/report.py",
+      "explanation": "Runs in a thread after the laptop disconnects. For each sample: frame ablation (full clip again, then one frame pair hidden per call; confidence drop per pair), a grid image of the deciding call's frames (top-2 pairs in red), and report.md with procedure, summary per label, sampling method and samples, in logs/eval_<time>/ (one folder per laptop session)."
     }
   ],
   "boundaries": [
@@ -153,8 +167,8 @@
     },
     {
       "kind": "region",
-      "label": "kiserver: assembly_assistant.server",
-      "wraps": ["video_server", "motion", "sampler", "smoother", "videovlm", "prompts", "log"]
+      "label": "kiserver: assembly_assistant.server + evaluation",
+      "wraps": ["video_server", "motion", "sampler", "smoother", "videovlm", "prompts", "log", "reservoir", "report"]
     }
   ],
   "connections": [
@@ -171,7 +185,7 @@
     { "id": "vc-frames", "from": "camera", "to": "video_client", "label": "640x480 frames", "variant": "emphasis" },
     { "id": "vc-wire", "from": "video_client", "to": "wire", "label": "pack_frame" },
     { "id": "vc-upload", "from": "video_client", "to": "video_server", "label": "JPEG via SSH tunnel", "variant": "emphasis" },
-    { "id": "vs-results", "from": "video_server", "to": "video_client", "label": "state, call, display", "variant": "emphasis" },
+    { "id": "vs-results", "from": "video_server", "to": "video_client", "label": "display, sample", "variant": "emphasis" },
     { "id": "vs-wire", "from": "video_server", "to": "wire", "label": "unpack_frame" },
     { "id": "vs-motion", "from": "video_server", "to": "motion", "label": "update" },
     { "id": "vs-sampler", "from": "video_server", "to": "sampler", "label": "sample_uniform" },
@@ -182,6 +196,9 @@
     { "id": "vllm-vlm", "from": "vllm", "to": "videovlm", "label": "JSON + logprobs", "variant": "emphasis" },
     { "id": "vs-log", "from": "video_server", "to": "log", "label": "JSON lines" },
     { "id": "vc-panels", "from": "video_client", "to": "panels", "label": "draw_* panels" },
-    { "id": "vc-show", "from": "video_client", "to": "window", "label": "live frame + label" }
+    { "id": "vc-show", "from": "video_client", "to": "window", "label": "live frame + label" },
+    { "id": "vs-reservoir", "from": "video_server", "to": "reservoir", "label": "offer" },
+    { "id": "vs-report", "from": "video_server", "to": "report", "label": "at disconnect" },
+    { "id": "vlm-report", "from": "videovlm", "to": "report", "label": "ablation answers" }
   ]
 }

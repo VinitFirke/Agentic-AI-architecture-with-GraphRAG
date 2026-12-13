@@ -40,10 +40,7 @@
 <header>
   <h1>Assembly Assistant</h1>
   <label>Branch <select id="branch" aria-label="Branch"></select></label>
-  <div class="tabs" role="group" aria-label="Diagram">
-    <button type="button" data-view="uml" aria-pressed="true">UML</button>
-    <button type="button" data-view="architecture" aria-pressed="false">Architecture</button>
-  </div>
+  <div class="tabs" id="tabs" role="group" aria-label="Diagram"></div>
   <div class="meta">
     <span id="state"></span>
     <span id="commit"></span>
@@ -55,7 +52,7 @@
 (async () => {
   const select = document.getElementById("branch");
   const frame = document.getElementById("frame");
-  const buttons = [...document.querySelectorAll(".tabs button")];
+  const tabs = document.getElementById("tabs");
   let manifest;
   try {
     const response = await fetch("branches.json", { cache: "no-store" });
@@ -76,11 +73,22 @@
     select.append(group);
   }
 
+  // One UML page per package part (uml_server, uml_station); older builds have one uml page.
+  function views(branch) {
+    const parts = branch && branch.uml_parts && branch.uml_parts.length ? branch.uml_parts : null;
+    const uml = parts
+      ? parts.map((part) => ({ id: `uml_${part}`, label: `UML ${part}` }))
+      : [{ id: "uml", label: "UML" }];
+    return [...uml, { id: "architecture", label: "Architecture" }];
+  }
+
   function readHash() {
     const params = new URLSearchParams(location.hash.slice(1));
     const fallback = branches.find((b) => b.name === manifest.default_branch) || branches[0];
     const branch = branches.find((b) => b.name === params.get("branch")) || fallback;
-    const view = params.get("view") === "architecture" ? "architecture" : "uml";
+    const list = views(branch);
+    const requested = params.get("view");
+    const view = list.some((v) => v.id === requested) ? requested : list[0].id;
     return { branch, view };
   }
 
@@ -88,7 +96,13 @@
     const { branch, view } = readHash();
     if (!branch) return;
     select.value = branch.name;
-    for (const b of buttons) b.setAttribute("aria-pressed", String(b.dataset.view === view));
+    tabs.replaceChildren(...views(branch).map((v) => {
+      const button = Object.assign(document.createElement("button"),
+        { type: "button", textContent: v.label });
+      button.dataset.view = v.id;
+      button.setAttribute("aria-pressed", String(v.id === view));
+      return button;
+    }));
     const url = `branches/${branch.slug}/${view}.html`;
     if (frame.getAttribute("src") !== url) frame.setAttribute("src", url);
     document.getElementById("open").href = url;
@@ -116,7 +130,10 @@
   }
 
   select.addEventListener("change", () => go({ branch: select.value }));
-  for (const b of buttons) b.addEventListener("click", () => go({ view: b.dataset.view }));
+  tabs.addEventListener("click", (event) => {
+    const button = event.target.closest("button");
+    if (button) go({ view: button.dataset.view });
+  });
   window.addEventListener("hashchange", show);
   show();
 })();

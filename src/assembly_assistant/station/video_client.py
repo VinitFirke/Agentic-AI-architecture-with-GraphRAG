@@ -1,10 +1,12 @@
-"""Video client (feature 06): camera and window on the laptop, Qwen3.5-9B on kiserver.
+"""Video client (features 06, 07): camera and window on the laptop, Qwen3.5-9B on kiserver.
 
 Run with:  python -m assembly_assistant.station.video_client
 First start vLLM (scripts/serve_vllm.sh) and  python -m assembly_assistant.server.video_action_app
 on kiserver, then open the tunnel:  ssh -N -L 8766:127.0.0.1:8766 <user>@kiserver
 
 Keys: q quit, f sampling fps (2 / 4 / 8), w window (2 / 3 / 4 s).
+Feature 07: actions sampled for the evaluation report get a banner and a * in the history; the
+report is written on kiserver when this client quits.
 """
 
 from __future__ import annotations
@@ -21,7 +23,12 @@ import pyrealsense2 as rs
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import ClientConnection, connect
 
-from assembly_assistant.server.config import FPS_CHOICES, HISTORY_LEN, WINDOW_CHOICES
+from assembly_assistant.server.config import (
+    FPS_CHOICES,
+    HISTORY_LEN,
+    MIN_ACTION_CONFIDENCE,
+    WINDOW_CHOICES,
+)
 from assembly_assistant.server.sampler import frame_count
 from assembly_assistant.station import config
 from assembly_assistant.station.ui.panels import (
@@ -43,6 +50,8 @@ ACTION_COLORS = {  # BGR
     "error": (0, 0, 255),  # red
 }
 PAUSE_COLOR = (150, 150, 150)
+BANNER_COLOR = (0, 255, 255)  # yellow
+ACTIONS = ("pick_up", "place", "push", "rotate")
 LABEL_Y = 75  # baseline of the large label: below the FPS text
 WS_MAX_MESSAGE_BYTES = 4 * 1024 * 1024
 
@@ -56,6 +65,8 @@ class ServerResults:
         self.call: dict | None = None  # newest "call" message
         self.display: dict | None = None  # newest "display" message
         self.history: deque[dict] = deque(maxlen=HISTORY_LEN)  # finished actions, newest first
+        self.sampled: set[float] = set()  # start times of the actions in the report sample now
+        self.banner: tuple[str, float] | None = None  # text, perf_counter time to hide it
         self.closed = False
         self.close_reason = ""
 
@@ -74,11 +85,24 @@ def receive_loop(ws: ClientConnection, results: ServerResults) -> None:
                     results.display = data
                     if data.get("segment"):
                         results.history.appendleft(data["segment"])
+                elif kind == "sample":
+                    on_sample(results, data)
     except ConnectionClosed as err:
         results.close_reason = str(err)
     finally:
         with results.lock:
             results.closed = True
+
+
+def on_sample(results: ServerResults, data: dict) -> None:
+    """An action entered the report sample, maybe replacing an older one of its label."""
+    results.sampled.add(data["start"])
+    text = f"SAMPLED for report: {data['action'].replace('_', ' ').upper()} #{data['slot']}"
+    if data.get("replaced_start") is not None:
+        results.sampled.discard(data["replaced_start"])
+        replaced = time.strftime("%H:%M:%S", time.localtime(data["replaced_start"]))
+        text += f" (replaces {replaced})"
+    results.banner = (text, time.perf_counter() + config.SAMPLE_BANNER_S)
 
 
 def start_camera() -> rs.pipeline:
@@ -143,6 +167,9 @@ def main() -> None:
         receiver.join(timeout=2)
         cv2.destroyAllWindows()
         print("Stopped.")
+        report_dir = results.state.get("report_dir")
+        if report_dir:
+            print(f"The report is built on kiserver: {report_dir}/report.md")
 
 
 def run_loop(pipeline: rs.pipeline, ws: ClientConnection, results: ServerResults) -> None:
@@ -179,12 +206,16 @@ def run_loop(pipeline: rs.pipeline, ws: ClientConnection, results: ServerResults
             with results.lock:
                 state, call, display = results.state, results.call, results.display
                 history = list(results.history)
+                sampled = set(results.sampled)
+                banner = results.banner
                 closed = results.closed
             if closed:
                 print(f"The server closed the connection. {results.close_reason}", file=sys.stderr)
                 break
 
-            view = render(image, state, call, display, history)
+            if banner is not None and time.perf_counter() > banner[1]:
+                banner = None
+            view = render(image, state, call, display, history, sampled, banner)
             fps = fps_counter.tick()
             if config.SHOW_FPS:
                 draw_fps(view, fps, config.LABEL_COLOR)
@@ -225,6 +256,8 @@ def render(
     call: dict | None,
     display: dict | None,
     history: list[dict],
+    sampled: set[float],
+    banner: tuple[str, float] | None,
 ) -> np.ndarray:
     view = live.copy()
 
@@ -236,31 +269,38 @@ def render(
         color = ACTION_COLORS.get(display["action"], config.LABEL_COLOR)
         draw_action_label(view, text, color, scale=1.2, y=LABEL_Y)
 
-    # Top right, small: finished actions, newest first
+    # Top right, small: finished actions, newest first; * = in the report sample now
     lines = []
     for segment in history:
         stamp = time.strftime("%H:%M:%S", time.localtime(segment["start"]))
         label = segment["action"].replace("_", " ").upper()
+        mark = "* " if segment["start"] in sampled else ""
         line = (
-            f"{stamp} {label} {segment['object']} {segment['confidence']:.0%} "
+            f"{mark}{stamp} {label} {segment['object']} {segment['confidence']:.0%} "
             f"{segment['duration_s']:.1f}s"
         )
         lines.append((line, ACTION_COLORS.get(segment["action"], config.LABEL_COLOR)))
     draw_history(view, lines)
 
-    # Bottom left: motion, last call, sampling, raw answer
+    # Bottom left, 2 lines: sampling; motion, last call, raw answer
+    lines = []
+    if state:
+        fps, window_s = state["sample_fps"], state["window_s"]
+        lines.append(f"{fps} fps x {window_s} s = {frame_count(fps, window_s)} frames")
     parts = ["motion on" if display and display["motion"] else "motion off"]
     if call is not None:
         parts.append(f"call #{call['call_id']} {call['latency_ms'] / 1000:.2f} s")
-    if state:
-        fps, window_s = state["sample_fps"], state["window_s"]
-        parts.append(f"{fps} fps x {window_s} s = {frame_count(fps, window_s)} frames")
-    if call is not None:
         raw = call["action"]
         if call["confidence"] is not None:
             raw += f" {call['confidence']:.0%}"
+        low = call["confidence"] is not None and call["confidence"] < MIN_ACTION_CONFIDENCE
+        if call["action"] in ACTIONS and low and not call.get("voted", True):
+            raw += f" (below {MIN_ACTION_CONFIDENCE:.0%})"
         parts.append(f"raw: {raw}")
-    draw_lines(view, [" | ".join(parts)], config.LABEL_COLOR)
+    lines.append(" | ".join(parts))
+    draw_lines(view, lines, config.LABEL_COLOR)
+    if banner is not None:  # above the bottom lines
+        draw_lines(view, [banner[0], *([""] * len(lines))], BANNER_COLOR)
     return view
 
 

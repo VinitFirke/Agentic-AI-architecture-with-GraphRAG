@@ -39,9 +39,27 @@ and the action server. They talk over a WebSocket through an SSH tunnel.
    when nothing moves. Finished actions are listed in the top right corner.
    Keys: `q` quit, `f` sampling fps (2 / 4 / 8), `w` window length (2 / 3 / 4 s).
 
-The settings (fps, window, motion thresholds, smoothing) are in
+The settings (fps, window, motion thresholds, smoothing, `MIN_ACTION_CONFIDENCE`) are in
 `src/assembly_assistant/server/config.py`; the prompt is in
 `src/assembly_assistant/server/prompts.py`.
+
+### Evaluation report (feature 07)
+
+While you work, finished actions are sampled at random for an evaluation report (stratified
+reservoir sampling: up to 3 per label). The window shows `SAMPLED for report: PUSH #2`, and the
+sampled actions have a `*` in the history. An action answer below `MIN_ACTION_CONFIDENCE`
+(0.70) does not vote; the status line then shows `(below 70%)`.
+
+When you press `q`, kiserver builds the report (keep vLLM running: the frame ablation needs
+about 2 s per sample):
+
+```text
+logs/eval_<time>/report.md          open it in VS Code (Markdown preview) on kiserver
+logs/eval_<time>/s01_push_grid.jpg  the frames of each sample, red = the frames that mattered
+```
+
+The server terminal prints `Report written: ...` when it is done. Sampling and ablation
+settings (`SAMPLES_PER_LABEL`, `SAMPLE_SEED`, `ABLATION_*`) are in `server/config.py`.
 
 The local station app with MediaPipe hand tracking (features 01-02) still runs with
 `python -m assembly_assistant.station.app`.
@@ -59,10 +77,16 @@ Current `main`:
 
 ![Architecture diagram of main](https://vinitfirke.github.io/Agentic-AI-architecture-with-GraphRAG/preview/architecture.svg)
 
-**UML (modules and classes)**
+**UML (modules and classes), one diagram per part**
 
-![UML diagram of main](https://vinitfirke.github.io/Agentic-AI-architecture-with-GraphRAG/preview/uml.svg)
+![UML diagram of the server part of main](https://vinitfirke.github.io/Agentic-AI-architecture-with-GraphRAG/preview/uml_server.svg)
 
-The UML is generated from the code in `src/assembly_assistant`. The architecture diagram is
+![UML diagram of the evaluation part of main](https://vinitfirke.github.io/Agentic-AI-architecture-with-GraphRAG/preview/uml_evaluation.svg)
+
+![UML diagram of the station part of main](https://vinitfirke.github.io/Agentic-AI-architecture-with-GraphRAG/preview/uml_station.svg)
+
+The UML is generated from the code in `src/assembly_assistant`, one diagram per subpackage
+(`server`, `evaluation`, and `station` with the top-level modules such as `wire.py`). Archify
+allows 13 rows of 3 boxes per class diagram, so one diagram for all code does not fit. The architecture diagram is
 written by hand in `diagrams/architecture.json` on each branch. Both are rendered with
 [Archify](https://github.com/tt-a1i/archify) by `.github/workflows/diagrams.yml`.

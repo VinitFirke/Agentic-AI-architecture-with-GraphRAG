@@ -1,4 +1,4 @@
-"""Build the diagram site: one UML and one architecture page per branch.
+"""Build the diagram site: UML pages (one per package part) and one architecture page per branch.
 
 Reads every `origin/*` branch (except experiment/* and gh-pages), renders its
 diagrams with Archify, and writes them into the site folder. Branches that
@@ -162,21 +162,33 @@ def build_branch(
         work = Path(tmp) / "work"
         work.mkdir()
 
-        uml_json = work / "uml.json"
-        diagram = build_uml.build(tree, title_suffix=name)
-        if diagram is None:
-            entry["uml"] = "placeholder"
-            placeholder(
-                out / "uml.html",
-                f"UML · {name}",
-                f"No Python code in src/{build_uml.PACKAGE} on this branch yet.",
-            )
+        uml_sources: dict[str, tuple[Path, str]] = {}  # part -> (JSON, status)
+        try:
+            diagrams = build_uml.build(tree, title_suffix=name)
+        except build_uml.TooManyRows as err:  # never stop the whole site for one branch
+            entry["uml"] = "error"
+            placeholder(out / "uml.html", f"UML · {name}", "The UML does not fit.", str(err))
         else:
-            uml_json.write_text(json.dumps(diagram, indent=2), encoding="utf-8")
-            error = render(archify_root, "class", uml_json, out / "uml.html")
-            entry["uml"] = "error" if error else "ok"
-            if error:
-                placeholder(out / "uml.html", f"UML · {name}", "UML rendering failed.", error)
+            if diagrams is None:
+                entry["uml"] = "placeholder"
+                placeholder(
+                    out / "uml.html",
+                    f"UML · {name}",
+                    f"No Python code in src/{build_uml.PACKAGE} on this branch yet.",
+                )
+            else:
+                entry["uml_parts"] = list(diagrams)
+                for part, diagram in diagrams.items():
+                    uml_json = work / f"uml_{part}.json"
+                    uml_json.write_text(json.dumps(diagram, indent=2), encoding="utf-8")
+                    target = out / f"uml_{part}.html"
+                    error = render(archify_root, "class", uml_json, target)
+                    uml_sources[part] = (uml_json, "error" if error else "ok")
+                    if error:
+                        title = f"UML {part} · {name}"
+                        placeholder(target, title, "UML rendering failed.", error)
+                statuses = [status for _, status in uml_sources.values()]
+                entry["uml"] = "error" if "error" in statuses else "ok"
 
         arch_json = tree / ARCHITECTURE_FILE
         if not arch_json.is_file():
@@ -199,11 +211,21 @@ def build_branch(
                 )
 
         if previews is not None:
-            for kind, source, status, label in (
-                ("class", uml_json, entry["uml"], "UML"),
-                ("architecture", arch_json, entry["architecture"], "architecture"),
-            ):
-                svg = previews / f"{'uml' if kind == 'class' else 'architecture'}.svg"
+            jobs = [
+                ("class", source, status, f"uml_{part}.svg", f"UML {part}")
+                for part, (source, status) in uml_sources.items()
+            ] or [("class", None, "missing", "uml.svg", "UML")]
+            jobs.append(
+                (
+                    "architecture",
+                    arch_json,
+                    entry["architecture"],
+                    "architecture.svg",
+                    "architecture",
+                )
+            )
+            for kind, source, status, filename, label in jobs:
+                svg = previews / filename
                 if svg.exists():
                     svg.unlink()
                 if status != "ok" or not export_svg(archify_root, kind, source, svg):
