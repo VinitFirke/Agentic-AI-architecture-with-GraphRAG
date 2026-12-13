@@ -1,4 +1,4 @@
-"""Text panels on the window: FPS counter, action label, status lines."""
+"""Text panels on the window: FPS counter, action label, status lines, history."""
 
 import time
 
@@ -43,10 +43,25 @@ def draw_lines(image: np.ndarray, lines: list[str], color: tuple[int, int, int])
 
 
 def draw_action_label(
-    image: np.ndarray, label: str, color: tuple[int, int, int], scale: float = 1.3
+    image: np.ndarray, label: str, color: tuple[int, int, int], scale: float = 1.3, y: int = 45
 ) -> None:
-    """The recognized action, large, at the top center."""
+    """The recognized action, large, at the top center (baseline at y)."""
     font, thickness = cv2.FONT_HERSHEY_SIMPLEX, 3
     (text_width, _), _ = cv2.getTextSize(label, font, scale, thickness)
     x = max((image.shape[1] - text_width) // 2, 0)
-    draw_text(image, label, (x, 45), color, scale=scale)
+    draw_text(image, label, (x, y), color, scale=scale)
+
+
+def draw_history(
+    image: np.ndarray,
+    lines: list[tuple[str, tuple[int, int, int]]],
+    scale: float = 0.45,
+    top: int = 110,
+) -> None:
+    """Small text lines in the top right corner, the first line at the top (baseline at top)."""
+    font, thickness = cv2.FONT_HERSHEY_SIMPLEX, 2
+    width = image.shape[1]
+    for row, (line, color) in enumerate(lines):
+        (text_width, text_height), _ = cv2.getTextSize(line, font, scale, thickness)
+        x = max(width - text_width - 10, 0)
+        draw_text(image, line, (x, top + row * (text_height + 10)), color, scale=scale)

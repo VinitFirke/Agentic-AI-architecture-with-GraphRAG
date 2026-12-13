@@ -1,7 +1,10 @@
-"""Remote client (feature 04): camera and window on the laptop, MediaPipe + VLM on kiserver.
+"""Video client (feature 06): camera and window on the laptop, Qwen3.5-9B on kiserver.
 
-Run with:  python -m assembly_assistant.station.remote_client
-First open the tunnel:  ssh -N -L 8766:127.0.0.1:8766 <user>@kiserver
+Run with:  python -m assembly_assistant.station.video_client
+First start vLLM (scripts/serve_vllm.sh) and  python -m assembly_assistant.server.video_action_app
+on kiserver, then open the tunnel:  ssh -N -L 8766:127.0.0.1:8766 <user>@kiserver
+
+Keys: q quit, f sampling fps (2 / 4 / 8), w window (2 / 3 / 4 s).
 """
 
 from __future__ import annotations
@@ -10,7 +13,7 @@ import json
 import sys
 import threading
 import time
-from collections import OrderedDict
+from collections import deque
 
 import cv2
 import numpy as np
@@ -18,26 +21,29 @@ import pyrealsense2 as rs
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import ClientConnection, connect
 
+from assembly_assistant.server.config import FPS_CHOICES, HISTORY_LEN, WINDOW_CHOICES
+from assembly_assistant.server.sampler import frame_count
 from assembly_assistant.station import config
-from assembly_assistant.station.ui.overlays import draw_hands
 from assembly_assistant.station.ui.panels import (
     FpsCounter,
     draw_action_label,
     draw_fps,
+    draw_history,
     draw_lines,
 )
-from assembly_assistant.wire import hand_from_dict, pack_frame
+from assembly_assistant.wire import pack_frame
 
 ACTION_COLORS = {  # BGR
     "pick_up": (0, 220, 255),  # yellow
-    "push": (255, 160, 0),  # blue
     "place": (0, 220, 0),  # green
+    "push": (255, 160, 0),  # blue
     "rotate": (255, 0, 255),  # magenta
     "none": (220, 220, 220),  # light gray
     "unknown": (0, 140, 255),  # orange
     "error": (0, 0, 255),  # red
 }
-INACTIVE_COLOR = (150, 150, 150)
+PAUSE_COLOR = (150, 150, 150)
+LABEL_Y = 75  # baseline of the large label: below the FPS text
 WS_MAX_MESSAGE_BYTES = 4 * 1024 * 1024
 
 
@@ -46,9 +52,10 @@ class ServerResults:
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.frame: dict | None = None  # newest "frame" result (+ "recv_time")
-        self.action: dict | None = None  # newest "action" result
         self.state: dict = {}
+        self.call: dict | None = None  # newest "call" message
+        self.display: dict | None = None  # newest "display" message
+        self.history: deque[dict] = deque(maxlen=HISTORY_LEN)  # finished actions, newest first
         self.closed = False
         self.close_reason = ""
 
@@ -59,13 +66,14 @@ def receive_loop(ws: ClientConnection, results: ServerResults) -> None:
             data = json.loads(message)
             kind = data.get("type")
             with results.lock:
-                if kind == "frame":
-                    data["recv_time"] = time.perf_counter()
-                    results.frame = data
-                elif kind == "action":
-                    results.action = data
-                elif kind == "state":
+                if kind == "state":
                     results.state = data
+                elif kind == "call":
+                    results.call = data
+                elif kind == "display":
+                    results.display = data
+                    if data.get("segment"):
+                        results.history.appendleft(data["segment"])
     except ConnectionClosed as err:
         results.close_reason = str(err)
     finally:
@@ -106,7 +114,7 @@ def connect_to_server() -> ClientConnection:
         print(f"Cannot connect to {config.SERVER_WS_URL}: {err}", file=sys.stderr)
         print(
             "Check: the server runs on kiserver "
-            "(python -m assembly_assistant.server.action_app), and the tunnel is open "
+            "(python -m assembly_assistant.server.video_action_app), and the tunnel is open "
             "(ssh -N -L 8766:127.0.0.1:8766 <user>@kiserver).",
             file=sys.stderr,
         )
@@ -124,8 +132,8 @@ def main() -> None:
     receiver.start()
     pipeline = start_camera()
     print(
-        f"Connected to {config.SERVER_WS_URL}. Keys: '{config.GATE_KEY}' gate, "
-        f"'{config.LANDMARK_TEXT_KEY}' landmark text, '{config.QUIT_KEY}' quit."
+        f"Connected to {config.SERVER_WS_URL}. Keys: '{config.FPS_KEY}' fps, "
+        f"'{config.WINDOW_KEY}' window, '{config.QUIT_KEY}' quit."
     )
     try:
         run_loop(pipeline, ws, results)
@@ -140,7 +148,6 @@ def main() -> None:
 def run_loop(pipeline: rs.pipeline, ws: ClientConnection, results: ServerResults) -> None:
     cv2.namedWindow(config.WINDOW_NAME, cv2.WINDOW_NORMAL)
     fps_counter = FpsCounter()
-    sent: OrderedDict[int, tuple[np.ndarray, float]] = OrderedDict()  # frame_id -> image, time
     frame_id = 0
     last_ts_ms = -1.0
     encode_params = [cv2.IMWRITE_JPEG_QUALITY, config.JPEG_QUALITY]
@@ -160,27 +167,24 @@ def run_loop(pipeline: rs.pipeline, ws: ClientConnection, results: ServerResults
                 continue
             last_ts_ms = ts_ms
 
-            # Copy: the camera reuses its buffers, and the image is kept for up to 2 s.
-            image = np.asanyarray(color.get_data()).copy()
+            image = np.asanyarray(color.get_data())
             frame_id += 1
             jpeg = cv2.imencode(".jpg", image, encode_params)[1].tobytes()
             try:
-                ws.send(pack_frame(frame_id, ts_ms, jpeg))
+                ws.send(pack_frame(frame_id, ts_ms, jpeg))  # every frame
             except ConnectionClosed:
                 print("The server closed the connection.", file=sys.stderr)
                 break
-            sent[frame_id] = (image, time.perf_counter())
-            while len(sent) > config.SENT_FRAME_BUFFER:
-                sent.popitem(last=False)
 
             with results.lock:
-                frame_result, action, state = results.frame, results.action, results.state
+                state, call, display = results.state, results.call, results.display
+                history = list(results.history)
                 closed = results.closed
             if closed:
                 print(f"The server closed the connection. {results.close_reason}", file=sys.stderr)
                 break
 
-            view = render(image, frame_result, action, state, sent)
+            view = render(image, state, call, display, history)
             fps = fps_counter.tick()
             if config.SHOW_FPS:
                 draw_fps(view, fps, config.LABEL_COLOR)
@@ -189,55 +193,74 @@ def run_loop(pipeline: rs.pipeline, ws: ClientConnection, results: ServerResults
             key = cv2.waitKey(1) & 0xFF
             if key == ord(config.QUIT_KEY) or window_closed():
                 break
-            if key == ord(config.GATE_KEY):
-                ws.send(json.dumps({"type": "toggle", "name": "gate"}))
-            elif key == ord(config.LANDMARK_TEXT_KEY):
-                ws.send(json.dumps({"type": "toggle", "name": "landmark_text"}))
+            if key == ord(config.FPS_KEY) and state:
+                value = next_choice(FPS_CHOICES, state["sample_fps"])
+                ws.send(json.dumps({"type": "set", "sample_fps": value}))
+            elif key == ord(config.WINDOW_KEY) and state:
+                value = next_choice(WINDOW_CHOICES, state["window_s"])
+                ws.send(json.dumps({"type": "set", "window_s": value}))
     except KeyboardInterrupt:
         pass
 
 
+def next_choice(choices: tuple[int, ...], current: int) -> int:
+    if current not in choices:
+        return choices[0]
+    return choices[(choices.index(current) + 1) % len(choices)]
+
+
+def action_text(action: str, obj: str | None, confidence: float | None) -> str:
+    """'PICK UP - cylinder 78%'."""
+    text = action.replace("_", " ").upper()
+    if obj:
+        text += f" - {obj}"
+    if confidence is not None:
+        text += f" {confidence:.0%}"
+    return text
+
+
 def render(
     live: np.ndarray,
-    frame_result: dict | None,
-    action: dict | None,
     state: dict,
-    sent: OrderedDict[int, tuple[np.ndarray, float]],
+    call: dict | None,
+    display: dict | None,
+    history: list[dict],
 ) -> np.ndarray:
-    """Show the frame of the newest server result, so the skeleton fits the image."""
-    lines = []
-    if frame_result is not None and frame_result["frame_id"] in sent:
-        image, sent_time = sent[frame_result["frame_id"]]
-        view = image.copy()
-        hands = [hand_from_dict(hand) for hand in frame_result["hands"]]
-        draw_hands(
-            view,
-            hands,
-            point_color=config.LANDMARK_COLOR,
-            line_color=config.CONNECTION_COLOR,
-            label_color=config.LABEL_COLOR,
-        )
-        round_trip_ms = (frame_result["recv_time"] - sent_time) * 1000
-        lines.append(f"Round trip: {round_trip_ms:.0f} ms")
-        gate_open = frame_result["gate_open"]
+    view = live.copy()
+
+    # Top center, large: the stable label or PAUSE
+    if display is None or display["action"] == "pause":
+        draw_action_label(view, "PAUSE", PAUSE_COLOR, scale=1.2, y=LABEL_Y)
     else:
-        view = live.copy()
-        lines.append("Waiting for the server ...")
-        gate_open = False
+        text = action_text(display["action"], display["object"], display["confidence"])
+        color = ACTION_COLORS.get(display["action"], config.LABEL_COLOR)
+        draw_action_label(view, text, color, scale=1.2, y=LABEL_Y)
 
-    gate_enabled = state.get("gate_enabled", True)
-    landmark_text = state.get("landmark_text", False)
-    active = gate_open or not gate_enabled
-    if action is not None:
-        label = action["action"]
-        color = ACTION_COLORS.get(label, config.LABEL_COLOR) if active else INACTIVE_COLOR
-        draw_action_label(view, label if active else f"last: {label}", color)
-        lines.append(f"VLM {action['latency_ms']:.0f} ms (#{action['call_id']})")
+    # Top right, small: finished actions, newest first
+    lines = []
+    for segment in history:
+        stamp = time.strftime("%H:%M:%S", time.localtime(segment["start"]))
+        label = segment["action"].replace("_", " ").upper()
+        line = (
+            f"{stamp} {label} {segment['object']} {segment['confidence']:.0%} "
+            f"{segment['duration_s']:.1f}s"
+        )
+        lines.append((line, ACTION_COLORS.get(segment["action"], config.LABEL_COLOR)))
+    draw_history(view, lines)
 
-    gate_text = ("OPEN" if gate_open else "closed") if gate_enabled else "off (VLM always on)"
-    lines.append(f"Gate: {gate_text} [{config.GATE_KEY}]")
-    lines.append(f"Landmark text: {'on' if landmark_text else 'off'} [{config.LANDMARK_TEXT_KEY}]")
-    draw_lines(view, lines, config.LABEL_COLOR)
+    # Bottom left: motion, last call, sampling, raw answer
+    parts = ["motion on" if display and display["motion"] else "motion off"]
+    if call is not None:
+        parts.append(f"call #{call['call_id']} {call['latency_ms'] / 1000:.2f} s")
+    if state:
+        fps, window_s = state["sample_fps"], state["window_s"]
+        parts.append(f"{fps} fps x {window_s} s = {frame_count(fps, window_s)} frames")
+    if call is not None:
+        raw = call["action"]
+        if call["confidence"] is not None:
+            raw += f" {call['confidence']:.0%}"
+        parts.append(f"raw: {raw}")
+    draw_lines(view, [" | ".join(parts)], config.LABEL_COLOR)
     return view
 
 

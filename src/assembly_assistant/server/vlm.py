@@ -1,295 +1,173 @@
-"""VLM adapter: Qwen3-VL through Ollama and LangChain. The only module that imports LangChain."""
+"""VLM adapter: Qwen3.5-9B on vLLM through LangChain ChatOpenAI. The only module that imports
+LangChain. The prompt text is in server/prompts.py.
+
+One call = one video: the sampled JPEGs as a vLLM JPEG sequence (data:video/jpeg;base64,f1,f2,...)
+with the sampling fps in media_io_kwargs, so Qwen knows the time of each frame.
+"""
 
 from __future__ import annotations
 
 import base64
-import enum
 import json
+import math
 import time
 import urllib.request
 from dataclasses import asdict, dataclass
+from typing import Literal
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
-from langchain_ollama import ChatOllama
-from pydantic import BaseModel, Field
+from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
+from langchain_core.runnables import Runnable
+from langchain_openai import ChatOpenAI
+from pydantic import BaseModel
 
-PROMPT_VERSION = "action.v1"
+from assembly_assistant.server.prompts import PROMPT_VERSION, SYSTEM_PROMPT, USER_TEXT
 
-SYSTEM_PROMPT = """\
-You see the hands of a worker at a table, from a camera.
-Image 1 was taken when the hand started to move. Image 2 is now.
-Name the action between the two images. Use exactly one label:
-- pick_up: the hand takes an object and lifts it from the table.
-- push: the hand presses or pushes an object; the object stays on the table.
-- place: an object is put down at a different position than in image 1.
-- rotate: an object is turned; it stays at about the same position.
-- none: no object is moved, or you are not sure.
-Answer only with JSON."""
-
-# Feature 05: one call with many frames, no MediaPipe.
-# "about 3 frames per second" must match RAW_FRAME_STEP in server/config.py (30 fps / 10).
-RAW_PROMPT_VERSION = "raw_action.v1"
-
-RAW_SYSTEM_PROMPT = """\
-You see frames from a camera that looks at a table. One person, the user, works at the table \
-with their hands.
-The frames are in time order, about 3 frames per second. Frame 1 is the oldest; the last frame \
-is now.
-Your task: recognize the action that the user's hands did with an object in these frames. \
-Use exactly one label:
-- pick_up: the user takes an object and lifts it from the table. At the end, the object is in \
-the hand.
-- place: the user puts an object from the hand down on the table and lets it go.
-- push: the user pushes or slides an object; the object stays on the table.
-- rotate: the user turns an object; it stays at about the same position.
-- none: no object moves, the action is not finished in the last frames, or you are not sure.
-Only report an action that is complete in these frames.
-Then give key_frames: up to 10 frame numbers that show the key steps of the action, in time order
-(for example: the hand reaches the object, the fingers close on it, the object leaves the table).
-If the label is none, give an empty list.
-Answer only with JSON."""
-
-MAX_KEY_FRAMES = 10  # upper limit in the JSON schema of ClipResult
-
-# Empty thinking block: the "thinking" qwen3-vl:2b then answers at once.
-_EMPTY_THINK = "<think>\n\n</think>\n\n"
+Action = Literal["pick_up", "place", "push", "rotate", "none"]
+ObjectKind = Literal["cube", "cylinder", "rectangular_block", "unknown"]
 
 
-class Action(enum.StrEnum):
-    pick_up = "pick_up"
-    push = "push"
-    place = "place"
-    rotate = "rotate"
-    none = "none"
-
-
-class ActionResult(BaseModel):
+class VideoResult(BaseModel):
+    # action first: its value is the first value token of the answer (the confidence token)
     action: Action
-
-
-class ClipResult(BaseModel):
-    action: Action
-    key_frames: list[int] = Field(default_factory=list, max_length=MAX_KEY_FRAMES)
+    object: ObjectKind
 
 
 @dataclass
 class VlmCall:
-    action: str  # one Action value, "unknown" (answer did not parse) or "error"
+    action: str  # an Action label, "unknown" (answer did not parse) or "error"
+    object: str  # an ObjectKind label
+    confidence: float | None  # probability of the first token of the action value
     parse_ok: bool
     latency_ms: float  # wall time of the call, from send to parsed answer
-    ollama_total_ms: float | None = None
-    ollama_load_ms: float | None = None
-    prompt_eval_ms: float | None = None
     prompt_tokens: int | None = None
-    eval_ms: float | None = None
     output_tokens: int | None = None
     raw_text: str = ""
     error: str | None = None
-    key_frames: list[int] | None = None  # ClipVLM only: frame numbers 1..N
 
     def as_dict(self) -> dict:
         return asdict(self)
 
 
-class ActionVLM:
+class VideoVLM:
     def __init__(
         self,
         model: str,
         base_url: str,
         temperature: float,
-        keep_alive: str,
         timeout_s: float,
-        skip_thinking: bool,
-        num_predict: int,
+        max_tokens: int,
+        top_logprobs: int,
     ) -> None:
         self.model = model
-        self.base_url = base_url
-        self.skip_thinking = skip_thinking
-        llm = ChatOllama(
-            model=model,
-            base_url=base_url,
-            temperature=temperature,
-            reasoning=False,
-            num_predict=num_predict,
-            keep_alive=keep_alive,
-            client_kwargs={"timeout": timeout_s},
-        )
-        # json_schema = Ollama "format": the answer must match ActionResult.
-        # include_raw keeps the AIMessage with the Ollama time values.
-        self._chain = llm.with_structured_output(
-            ActionResult, method="json_schema", include_raw=True
-        )
+        self.base_url = base_url.rstrip("/")
+        self._llm_kwargs = {
+            "model": model,
+            "base_url": self.base_url,
+            "api_key": "EMPTY",
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "logprobs": True,
+            "top_logprobs": top_logprobs,
+            "timeout": timeout_s,
+            "max_retries": 0,
+        }
+        self._chains: dict[float, Runnable] = {}  # one chain per sampling fps
 
-    def classify(self, before_jpeg: bytes, now_jpeg: bytes, motion_text: str | None) -> VlmCall:
-        messages = self._messages(before_jpeg, now_jpeg, motion_text)
-        start = time.perf_counter()
-        try:
-            result = self._chain.invoke(messages)
-        except Exception as err:  # connection error, timeout, Ollama error: never crash
-            latency_ms = (time.perf_counter() - start) * 1000
-            return VlmCall(
-                "error", False, round(latency_ms, 2), error=f"{type(err).__name__}: {err}"
+    def _chain(self, fps: float) -> Runnable:
+        if fps not in self._chains:
+            llm = ChatOpenAI(
+                **self._llm_kwargs,
+                extra_body={"media_io_kwargs": {"video": {"fps": fps}}},
             )
-        latency_ms = (time.perf_counter() - start) * 1000
+            # json_schema = vLLM structured output: the answer must match VideoResult.
+            # include_raw keeps the AIMessage with token counts and logprobs.
+            self._chains[fps] = llm.with_structured_output(
+                VideoResult, method="json_schema", include_raw=True
+            )
+        return self._chains[fps]
 
-        raw = result["raw"]
-        meta = raw.response_metadata if raw is not None else {}
-        parsed = result["parsed"]
-        return VlmCall(
-            action=parsed.action.value if parsed is not None else "unknown",
-            parse_ok=parsed is not None,
-            latency_ms=round(latency_ms, 2),
-            ollama_total_ms=_ns_to_ms(meta.get("total_duration")),
-            ollama_load_ms=_ns_to_ms(meta.get("load_duration")),
-            prompt_eval_ms=_ns_to_ms(meta.get("prompt_eval_duration")),
-            prompt_tokens=meta.get("prompt_eval_count"),
-            eval_ms=_ns_to_ms(meta.get("eval_duration")),
-            output_tokens=meta.get("eval_count"),
-            raw_text=str(raw.content) if raw is not None else "",
-            error=str(result["parsing_error"]) if result.get("parsing_error") else None,
-        )
-
-    def _messages(
-        self, before_jpeg: bytes, now_jpeg: bytes, motion_text: str | None
-    ) -> list[BaseMessage]:
-        # Fixed text first, then the images, then the variable text (cache-friendly order).
-        content: list[dict] = [
-            {"type": "text", "text": "Image 1 (when the motion started):"},
-            {"type": "image_url", "image_url": _data_url(before_jpeg)},
-            {"type": "text", "text": "Image 2 (now):"},
-            {"type": "image_url", "image_url": _data_url(now_jpeg)},
-        ]
-        if motion_text:
-            text = f"Hand motion from the skeleton: {motion_text}"
-            content.append({"type": "text", "text": text})
-        content.append({"type": "text", "text": "Answer with JSON."})
-        messages: list[BaseMessage] = [SystemMessage(SYSTEM_PROMPT), HumanMessage(content=content)]
-        if self.skip_thinking:
-            messages.append(AIMessage(_EMPTY_THINK))
-        return messages
-
-    def describe(self) -> dict:
-        """Ollama version and model digest, for the log. Empty values if Ollama is down."""
-        return _describe(self.base_url, self.model, PROMPT_VERSION)
-
-
-class ClipVLM:
-    """Feature 05: one call with all frames of a window. Returns the action and key frames."""
-
-    def __init__(
-        self,
-        model: str,
-        base_url: str,
-        temperature: float,
-        keep_alive: str,
-        timeout_s: float,
-        skip_thinking: bool,
-        num_predict: int,
-        num_ctx: int,
-        max_key_frames: int = MAX_KEY_FRAMES,
-    ) -> None:
-        self.model = model
-        self.base_url = base_url
-        self.skip_thinking = skip_thinking
-        self.max_key_frames = min(max_key_frames, MAX_KEY_FRAMES)
-        llm = ChatOllama(
-            model=model,
-            base_url=base_url,
-            temperature=temperature,
-            reasoning=False,
-            num_predict=num_predict,
-            num_ctx=num_ctx,  # large enough for all images: Ollama must not cut the prompt
-            keep_alive=keep_alive,
-            client_kwargs={"timeout": timeout_s},
-        )
-        self._chain = llm.with_structured_output(ClipResult, method="json_schema", include_raw=True)
-
-    def classify_clip(self, frames: list[bytes]) -> VlmCall:
-        """frames: JPEGs in time order, oldest first. Key frames are numbers 1..len(frames)."""
-        messages = self._messages(frames)
+    def classify_clip(self, frames: list[bytes], fps: float) -> VlmCall:
+        """frames: JPEGs in time order, oldest first, taken at `fps` frames per second."""
+        messages = _messages(frames)
         start = time.perf_counter()
         try:
-            result = self._chain.invoke(messages)
-        except Exception as err:  # connection error, timeout, Ollama error: never crash
+            result = self._chain(fps).invoke(messages)
+        except Exception as err:  # connection error, timeout, vLLM error: never crash
             latency_ms = (time.perf_counter() - start) * 1000
             return VlmCall(
                 "error",
+                "unknown",
+                None,
                 False,
                 round(latency_ms, 2),
                 error=f"{type(err).__name__}: {err}",
-                key_frames=[],
             )
         latency_ms = (time.perf_counter() - start) * 1000
 
         raw = result["raw"]
-        meta = raw.response_metadata if raw is not None else {}
         parsed = result["parsed"]
-        if parsed is None:
-            action, key_frames = "unknown", []
-        else:
-            action = parsed.action.value
-            key_frames = self._clean_key_frames(parsed, len(frames))
+        raw_text = str(raw.content) if raw is not None else ""
+        usage = (raw.usage_metadata or {}) if raw is not None else {}
+        logprobs = (raw.response_metadata.get("logprobs") or {}) if raw is not None else {}
         return VlmCall(
-            action=action,
+            action=parsed.action if parsed is not None else "unknown",
+            object=parsed.object if parsed is not None else "unknown",
+            confidence=action_confidence(raw_text, logprobs.get("content") or []),
             parse_ok=parsed is not None,
             latency_ms=round(latency_ms, 2),
-            ollama_total_ms=_ns_to_ms(meta.get("total_duration")),
-            ollama_load_ms=_ns_to_ms(meta.get("load_duration")),
-            prompt_eval_ms=_ns_to_ms(meta.get("prompt_eval_duration")),
-            prompt_tokens=meta.get("prompt_eval_count"),
-            eval_ms=_ns_to_ms(meta.get("eval_duration")),
-            output_tokens=meta.get("eval_count"),
-            raw_text=str(raw.content) if raw is not None else "",
+            prompt_tokens=usage.get("input_tokens"),
+            output_tokens=usage.get("output_tokens"),
+            raw_text=raw_text,
             error=str(result["parsing_error"]) if result.get("parsing_error") else None,
-            key_frames=key_frames,
         )
 
-    def _clean_key_frames(self, parsed: ClipResult, num_frames: int) -> list[int]:
-        """Only numbers 1..N, no duplicates, sorted, max_key_frames or fewer; none = empty."""
-        if parsed.action == Action.none:
-            return []
-        valid = sorted({k for k in parsed.key_frames if 1 <= k <= num_frames})
-        return valid[: self.max_key_frames]
-
-    def _messages(self, frames: list[bytes]) -> list[BaseMessage]:
-        content: list[dict] = []
-        for number, jpeg in enumerate(frames, start=1):
-            content.append({"type": "text", "text": f"Frame {number}:"})
-            content.append({"type": "image_url", "image_url": _data_url(jpeg)})
-        closing = f"There are {len(frames)} frames. Answer with JSON."
-        content.append({"type": "text", "text": closing})
-        messages: list[BaseMessage] = [
-            SystemMessage(RAW_SYSTEM_PROMPT),
-            HumanMessage(content=content),
-        ]
-        if self.skip_thinking:
-            messages.append(AIMessage(_EMPTY_THINK))
-        return messages
-
     def describe(self) -> dict:
-        """Ollama version and model digest, for the log. Empty values if Ollama is down."""
-        return _describe(self.base_url, self.model, RAW_PROMPT_VERSION)
+        """vLLM version and model info, for the log. An error text if vLLM is down."""
+        info: dict = {"model": self.model, "prompt_version": PROMPT_VERSION}
+        try:
+            root = self.base_url.removesuffix("/v1")
+            info["vllm_version"] = _get_json(f"{root}/version").get("version")
+            for entry in _get_json(f"{self.base_url}/models").get("data", []):
+                if entry.get("id") == self.model:
+                    info["max_model_len"] = entry.get("max_model_len")
+        except OSError as err:
+            info["vllm_error"] = str(err)
+        return info
 
 
-def _describe(base_url: str, model: str, prompt_version: str) -> dict:
-    info: dict = {"model": model, "prompt_version": prompt_version}
-    try:
-        info["ollama_version"] = _get_json(f"{base_url}/api/version").get("version")
-        for entry in _get_json(f"{base_url}/api/tags").get("models", []):
-            if entry.get("name") == model:
-                info["model_digest"] = entry.get("digest")
-                info["model_details"] = entry.get("details")
-    except OSError as err:
-        info["ollama_error"] = str(err)
-    return info
+def _messages(frames: list[bytes]) -> list[BaseMessage]:
+    # Fixed text first, then the video, then the question (cache-friendly order).
+    content: list[dict] = [
+        {"type": "video_url", "video_url": {"url": video_data_url(frames)}},
+        {"type": "text", "text": USER_TEXT},
+    ]
+    return [SystemMessage(SYSTEM_PROMPT), HumanMessage(content=content)]
 
 
-def _data_url(jpeg: bytes) -> str:
-    return "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
+def video_data_url(frames: list[bytes]) -> str:
+    """vLLM JPEG sequence: one base64 part per frame, joined with commas."""
+    parts = ",".join(base64.b64encode(jpeg).decode("ascii") for jpeg in frames)
+    return "data:video/jpeg;base64," + parts
 
 
-def _ns_to_ms(value: int | None) -> float | None:
-    return None if value is None else round(value / 1e6, 2)
+def action_confidence(raw_text: str, tokens: list[dict]) -> float | None:
+    """exp(logprob) of the token in which the action value starts. None if not found."""
+    key = raw_text.find('"action"')
+    if key < 0:
+        return None
+    colon = raw_text.find(":", key)
+    quote = raw_text.find('"', colon + 1) if colon >= 0 else -1
+    if quote < 0:
+        return None
+    value_start = quote + 1  # first character of the label
+
+    position = 0
+    for token in tokens:
+        text = token.get("token", "")
+        if position + len(text) > value_start:
+            return round(math.exp(token["logprob"]), 4)
+        position += len(text)
+    return None
 
 
 def _get_json(url: str) -> dict:

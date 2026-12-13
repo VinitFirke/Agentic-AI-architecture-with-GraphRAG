@@ -11,14 +11,14 @@ dependencies = [
     "numpy",
     "pyrealsense2",
     "mediapipe",
-    "websockets",  # feature 04: laptop <-> kiserver
+    "websockets",  # laptop <-> kiserver (video client)
 ]
 
 [project.optional-dependencies]
-# Only on kiserver: the VLM adapter (server/vlm.py)
+# Only on kiserver: the VLM adapter (server/vlm.py), LangChain ChatOpenAI -> vLLM
 server = [
     "langchain-core",
-    "langchain-ollama",
+    "langchain-openai",
     "pydantic",
 ]
 

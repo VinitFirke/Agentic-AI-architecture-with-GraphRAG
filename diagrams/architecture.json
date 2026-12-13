@@ -2,8 +2,8 @@
   "schema_version": 1,
   "diagram_type": "architecture",
   "meta": {
-    "title": "Assembly Assistant: hand tracking and VLM action recognition",
-    "subtitle": "Features 01-02: local station app (camera, MediaPipe, FPS). Feature 04: laptop client + kiserver action server (MediaPipe, motion gate, Qwen3-VL via Ollama, JSONL latency log). Feature 05: raw client + raw action server (no MediaPipe, 12 frames of the last 4 s per call, key frames saved)",
+    "title": "Assembly Assistant: hand tracking and video action recognition",
+    "subtitle": "Features 01-02: local station app (camera, MediaPipe, FPS). Feature 06: laptop video client + kiserver video action server (pixel motion check, uniform fps sampling, one video per call to Qwen3.5-9B on vLLM, majority-of-3 label, history, JSONL log)",
     "output": "architecture.html",
     "quality_profile": "standard",
     "feedback_links": false
@@ -60,7 +60,7 @@
       "type": "backend",
       "label": "Panels",
       "sublabel": "ui/panels.py",
-      "explanation": "FpsCounter.tick() returns smoothed frames per second; draw_fps(), draw_lines() and draw_action_label() (optional scale) write text with overlays.draw_text()."
+      "explanation": "FpsCounter.tick() returns smoothed frames per second; draw_fps(), draw_lines(), draw_action_label() (optional scale and y) and draw_history() (small lines, top right) write text with overlays.draw_text()."
     },
     {
       "id": "window",
@@ -70,98 +70,79 @@
       "explanation": "Shows the annotated image. Pressing q or closing the window ends the loop."
     },
     {
-      "id": "client",
-      "type": "frontend",
-      "label": "Remote client",
-      "sublabel": "station/remote_client.py",
-      "tag": "laptop",
-      "emphasis": true,
-      "explanation": "Feature 04 laptop entry. Streams 640x480 JPEG frames with frame id and camera time stamp, shows the frame of the newest result with skeleton, action label, VLM ms and round trip. Keys g / l toggle the gate and the landmark text."
-    },
-    {
       "id": "wire",
       "type": "backend",
       "label": "Wire format",
       "sublabel": "wire.py",
-      "explanation": "Shared message format: binary frame = length + JSON header + JPEG; JSON messages state, frame, action, toggle; Hand to/from dict. Feature 05 adds message and key_frames to the action message."
-    },
-    {
-      "id": "server",
-      "type": "backend",
-      "label": "Action server",
-      "sublabel": "server/action_app.py",
-      "tag": "kiserver",
-      "emphasis": true,
-      "explanation": "WebSocket server on 127.0.0.1:8766, one laptop at a time. Per frame: decode, HandTracker.detect, MotionGate.update, send hands back. A VLM worker runs one call at a time with the newest frame while the gate is open (or always if the gate is off), plus a final call at gate close."
-    },
-    {
-      "id": "gate",
-      "type": "backend",
-      "label": "MotionGate",
-      "sublabel": "server/gate.py",
-      "explanation": "Hand speed from wrist + fingertips. Opens after 3 fast frames, closes after 10 still frames. Ring buffer gives the 'before' frame 300 ms before the open."
-    },
-    {
-      "id": "motiontext",
-      "type": "backend",
-      "label": "Motion text",
-      "sublabel": "server/motion_text.py",
-      "explanation": "Turns the skeleton change (before vs now) into short text: wrist shift, grip change, hand turn. Added to the prompt when the landmark text switch is on."
-    },
-    {
-      "id": "vlm",
-      "type": "backend",
-      "label": "ActionVLM",
-      "sublabel": "server/vlm.py",
-      "tag": "LangChain",
-      "explanation": "The only module that imports LangChain. ChatOllama with a JSON-schema enum answer (pick_up, push, place, rotate, none), two images per call, empty think block so the thinking model answers at once. Returns label and Ollama timings. Feature 05 adds ClipVLM in the same module."
-    },
-    {
-      "id": "ollama",
-      "type": "external",
-      "label": "Ollama",
-      "sublabel": "qwen3-vl:2b on H100",
-      "explanation": "Ollama 0.40 on kiserver at 127.0.0.1:11434, model qwen3-vl:2b (Q4_K_M), kept loaded with keep_alive."
+      "explanation": "Shared message format: binary frame = length + JSON header {frame_id, ts_ms} + JPEG (pack_frame / unpack_frame). JSON messages: set (laptop -> server); state, call, display (server -> laptop)."
     },
     {
       "id": "log",
       "type": "database",
       "label": "Latency log",
-      "sublabel": "logs/{vlm,raw}_actions_*.jsonl",
-      "explanation": "server/latency_log.py writes one JSON line per event: run_start, warmup, connect, toggle, gate, call (latency_ms + Ollama prefill/decode times), disconnect, run_end. File prefix vlm_actions (feature 04) or raw_actions (feature 05)."
+      "sublabel": "logs/video_actions_*.jsonl",
+      "explanation": "server/latency_log.py writes one JSON line per event: run_start (vLLM version, prompt version, git, config), warmup, connect, set, motion_on, motion_off, call (fps, window, frame ids, action, object, confidence, latency, tokens, stale, shown label), segment, disconnect, run_end."
     },
     {
-      "id": "raw_client",
+      "id": "video_client",
       "type": "frontend",
-      "label": "Raw client",
-      "sublabel": "station/raw_client.py",
+      "label": "Video client",
+      "sublabel": "station/video_client.py",
       "tag": "laptop",
       "emphasis": true,
-      "explanation": "Feature 05 laptop entry. Sends every 640x480 JPEG frame, shows the live image, the last action sentence (kept until the next action) and one line about the last call. Reuses start_camera, connect_to_server and window_closed from remote_client.py. Key q only."
+      "explanation": "Feature 06 laptop entry. Starts the D435 at 640x480, sends every frame as JPEG, draws the stable label (e.g. PUSH - cube 82%) or PAUSE, the history of finished actions, and a status line (motion, last call, fps x window, raw answer). Keys: q quit, f fps 2/4/8, w window 2/3/4 s (choices from server/config.py)."
     },
     {
-      "id": "raw_server",
+      "id": "video_server",
       "type": "backend",
-      "label": "Raw action server",
-      "sublabel": "server/raw_action_app.py",
+      "label": "Video action server",
+      "sublabel": "server/video_action_app.py",
       "tag": "kiserver",
       "emphasis": true,
-      "explanation": "WebSocket server on 127.0.0.1:8766 (same port as feature 04, run one at a time), one laptop. Keeps all frames of the last 4 s (120 or fewer). A VLM worker runs back-to-back calls with every 10th frame (12 frames). For an action it saves the key frames and sends the sentence to the laptop."
+      "explanation": "WebSocket server on 127.0.0.1:8766, one laptop at a time. Keeps the last 4 s of frames and runs the motion check on each frame. While motion is on, a VLM worker runs back-to-back calls with the newest window; motion off = PAUSE and no calls. Sends state, call and display messages; warm-up call at start."
     },
     {
-      "id": "clipvlm",
+      "id": "motion",
       "type": "backend",
-      "label": "ClipVLM",
+      "label": "MotionDetector",
+      "sublabel": "server/motion.py",
+      "explanation": "JPEG decoded as 160x120 gray, blurred, difference to the frame before. On after 3 moving frames in a row, off after 800 ms without a moving frame. No MediaPipe."
+    },
+    {
+      "id": "sampler",
+      "type": "backend",
+      "label": "Sampler",
+      "sublabel": "server/sampler.py",
+      "explanation": "sample_uniform(window, fps, window_s): frames nearest to t_now - k/fps, oldest first, no frame used twice, always an even count (Qwen temporal patch = 2). Start: 4 fps x 3 s = 12 frames."
+    },
+    {
+      "id": "smoother",
+      "type": "backend",
+      "label": "LabelSmoother",
+      "sublabel": "server/smoother.py",
+      "explanation": "Shown label = the label of 2 or more of the last 3 calls (else it stays); none = PAUSE; reset at motion off. A shown action that ends becomes a Segment (action, object, confidence, start, end) for the history."
+    },
+    {
+      "id": "videovlm",
+      "type": "backend",
+      "label": "VideoVLM",
       "sublabel": "server/vlm.py",
       "tag": "LangChain",
-      "explanation": "classify_clip(frames): 'Frame k:' + image for each frame, JSON-schema answer {action, key_frames}, num_ctx 16384, empty think block. Keeps key frames 1..N, sorted, 10 or fewer; none = empty list."
+      "explanation": "The only module that imports LangChain. ChatOpenAI with a JSON-schema answer {action, object}; the frames go as one video (data:video/jpeg;base64,...) with the fps in media_io_kwargs. Confidence = probability of the action token from the logprobs. Errors never crash the server."
     },
     {
-      "id": "keyframes",
-      "type": "database",
-      "label": "Key frames",
-      "sublabel": "logs/raw_actions_*/call_*/",
-      "explanation": "One folder per call with an action (never for none): the original 640x480 JPEGs of the key frames, k01_frame001234.jpg ..."
+      "id": "prompts",
+      "type": "backend",
+      "label": "Prompts",
+      "sublabel": "server/prompts.py",
+      "explanation": "Prompt text only: PROMPT_VERSION (video_action.v1), SYSTEM_PROMPT, USER_TEXT."
+    },
+    {
+      "id": "vllm",
+      "type": "external",
+      "label": "vLLM",
+      "sublabel": "Qwen3.5-9B on H100",
+      "explanation": "vLLM 0.35 on kiserver at 127.0.0.1:8020 (OpenAI-compatible API), started by hand with scripts/serve_vllm.sh: thinking off, every sent frame kept, per-request fps, processed logprobs."
     }
   ],
   "boundaries": [
@@ -173,7 +154,7 @@
     {
       "kind": "region",
       "label": "kiserver: assembly_assistant.server",
-      "wraps": ["server", "gate", "motiontext", "vlm", "log", "raw_server", "clipvlm", "keyframes"]
+      "wraps": ["video_server", "motion", "sampler", "smoother", "videovlm", "prompts", "log"]
     }
   ],
   "connections": [
@@ -187,29 +168,20 @@
     { "id": "text", "from": "panels", "to": "overlays", "label": "draw_text" },
     { "id": "show", "from": "app", "to": "window", "label": "annotated image", "variant": "emphasis" },
     { "id": "quit", "from": "window", "to": "app", "label": "q / close", "variant": "dashed" },
-    { "id": "client-frames", "from": "camera", "to": "client", "label": "640x480 frames", "variant": "emphasis" },
-    { "id": "client-wire", "from": "client", "to": "wire", "label": "pack_frame" },
-    { "id": "upload", "from": "client", "to": "server", "label": "JPEG via SSH tunnel", "variant": "emphasis" },
-    { "id": "results", "from": "server", "to": "client", "label": "hands, gate, action, ms", "variant": "emphasis" },
-    { "id": "server-detect", "from": "server", "to": "tracker", "label": "detect" },
-    { "id": "server-gate", "from": "server", "to": "gate", "label": "update" },
-    { "id": "server-text", "from": "server", "to": "motiontext", "label": "describe_motion" },
-    { "id": "server-vlm", "from": "server", "to": "vlm", "label": "before + now JPEG", "variant": "emphasis" },
-    { "id": "vlm-ollama", "from": "vlm", "to": "ollama", "label": "ChatOllama", "variant": "emphasis" },
-    { "id": "server-log", "from": "server", "to": "log", "label": "JSON lines" },
-    { "id": "client-draw", "from": "client", "to": "overlays", "label": "draw_hands", "fromSide": "right", "toSide": "top" },
-    { "id": "client-show", "from": "client", "to": "window", "label": "annotated frame" },
-    { "id": "raw-client-frames", "from": "camera", "to": "raw_client", "label": "640x480 frames", "variant": "emphasis" },
-    { "id": "raw-client-wire", "from": "raw_client", "to": "wire", "label": "pack_frame" },
-    { "id": "raw-client-reuse", "from": "raw_client", "to": "client", "label": "reuses", "variant": "dashed" },
-    { "id": "raw-upload", "from": "raw_client", "to": "raw_server", "label": "every JPEG via SSH tunnel", "variant": "emphasis" },
-    { "id": "raw-results", "from": "raw_server", "to": "raw_client", "label": "action sentence, key frames", "variant": "emphasis" },
-    { "id": "raw-server-reuse", "from": "raw_server", "to": "server", "label": "git_version, config_values", "variant": "dashed" },
-    { "id": "raw-server-vlm", "from": "raw_server", "to": "clipvlm", "label": "12 JPEG frames", "variant": "emphasis" },
-    { "id": "clipvlm-ollama", "from": "clipvlm", "to": "ollama", "label": "ChatOllama, num_ctx 16384", "variant": "emphasis" },
-    { "id": "raw-server-keyframes", "from": "raw_server", "to": "keyframes", "label": "save key JPEGs" },
-    { "id": "raw-server-log", "from": "raw_server", "to": "log", "label": "JSON lines" },
-    { "id": "raw-client-panels", "from": "raw_client", "to": "panels", "label": "draw_action_label, draw_lines" },
-    { "id": "raw-client-show", "from": "raw_client", "to": "window", "label": "live frame + sentence" }
+    { "id": "vc-frames", "from": "camera", "to": "video_client", "label": "640x480 frames", "variant": "emphasis" },
+    { "id": "vc-wire", "from": "video_client", "to": "wire", "label": "pack_frame" },
+    { "id": "vc-upload", "from": "video_client", "to": "video_server", "label": "JPEG via SSH tunnel", "variant": "emphasis" },
+    { "id": "vs-results", "from": "video_server", "to": "video_client", "label": "state, call, display", "variant": "emphasis" },
+    { "id": "vs-wire", "from": "video_server", "to": "wire", "label": "unpack_frame" },
+    { "id": "vs-motion", "from": "video_server", "to": "motion", "label": "update" },
+    { "id": "vs-sampler", "from": "video_server", "to": "sampler", "label": "sample_uniform" },
+    { "id": "vs-vlm", "from": "video_server", "to": "videovlm", "label": "JPEGs + fps", "variant": "emphasis" },
+    { "id": "vs-smoother", "from": "video_server", "to": "smoother", "label": "add, reset" },
+    { "id": "vlm-prompts", "from": "prompts", "to": "videovlm", "label": "prompt text" },
+    { "id": "vlm-vllm", "from": "videovlm", "to": "vllm", "label": "one video", "variant": "emphasis" },
+    { "id": "vllm-vlm", "from": "vllm", "to": "videovlm", "label": "JSON + logprobs", "variant": "emphasis" },
+    { "id": "vs-log", "from": "video_server", "to": "log", "label": "JSON lines" },
+    { "id": "vc-panels", "from": "video_client", "to": "panels", "label": "draw_* panels" },
+    { "id": "vc-show", "from": "video_client", "to": "window", "label": "live frame + label" }
   ]
 }

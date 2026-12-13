@@ -1,4 +1,4 @@
-"""Station settings (features 01, 02 and 04).
+"""Station settings (features 01, 02 and 06).
 
 Plain constants, no logic. Later these values move to configs/station.yaml.
 """
@@ -41,11 +41,12 @@ SHOW_FPS = True
 WINDOW_NAME = "Assembly Assistant"
 QUIT_KEY = "q"
 
-# Remote client (feature 04): camera + window on the laptop, MediaPipe + VLM on kiserver
+# Video client (feature 06): camera + window on the laptop, VLM on kiserver
 SERVER_WS_URL = "ws://127.0.0.1:8766"  # the server, through the SSH tunnel
 CLIENT_WIDTH = 640
 CLIENT_HEIGHT = 480
 JPEG_QUALITY = 80  # 0 to 100
-SENT_FRAME_BUFFER = 60  # sent frames kept to show the frame of each result (2 s at 30 fps)
-GATE_KEY = "g"  # switch the motion gate on/off
-LANDMARK_TEXT_KEY = "l"  # switch the landmark text in the VLM prompt on/off
+# The choices and the history length are in server/config.py (FPS_CHOICES, WINDOW_CHOICES,
+# HISTORY_LEN), so laptop and server use the same values.
+FPS_KEY = "f"  # VLM sampling fps: next value of FPS_CHOICES (2 / 4 / 8)
+WINDOW_KEY = "w"  # VLM window: next value of WINDOW_CHOICES (2 / 3 / 4 s)
