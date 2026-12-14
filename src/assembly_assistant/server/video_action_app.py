@@ -1,7 +1,10 @@
-"""Video action server (features 06, 07): Qwen3.5-9B on vLLM sees the newest seconds as one video.
+"""Video action server (features 06-08): Qwen3.5-9B on vLLM sees the newest seconds as one video.
 
 Feature 07: finished actions are sampled (stratified reservoir); when the laptop disconnects,
 an evaluation report with frames and frame ablation is written to logs/eval_<time>/.
+Feature 08: YOLOE finds hands and objects in the sampled frames first (laptop key d: on/off);
+the VLM gets the frames with the boxes drawn and names only the action, the object comes from
+the detector. A GPU message (memory, KV cache, utilization) goes to the laptop every second.
 
 Run with:  python -m assembly_assistant.server.video_action_app
 First start vLLM (scripts/serve_vllm.sh) in its own terminal.
@@ -28,6 +31,15 @@ from websockets.exceptions import ConnectionClosed
 
 from assembly_assistant.evaluation.report import Sample, build_report
 from assembly_assistant.evaluation.reservoir import Offer, StratifiedReservoir
+from assembly_assistant.perception.detector import (
+    Detection,
+    ObjectDetector,
+    decode,
+    draw_detections,
+    encode,
+    touched_object,
+)
+from assembly_assistant.perception.gpu_monitor import GpuMonitor
 from assembly_assistant.server import config
 from assembly_assistant.server.latency_log import LatencyLog
 from assembly_assistant.server.motion import MotionDetector
@@ -41,10 +53,12 @@ LOG_PREFIX = "video_actions"
 
 @dataclass
 class Sampling:
-    """fps and window of the VLM input. Keys f and w on the laptop; kept on reconnect."""
+    """fps and window of the VLM input, detector on/off. Keys f, w, d on the laptop; kept on
+    reconnect."""
 
     sample_fps: int
     window_s: int
+    detector: bool
 
 
 @dataclass
@@ -57,6 +71,7 @@ class RecentCall:
     window_s: int
     call: VlmCall
     voted: bool
+    detector: bool  # feature 08: frames have boxes, object from the detector
 
 
 class Session:
@@ -66,12 +81,16 @@ class Session:
         self,
         ws: ServerConnection,
         vlm: VideoVLM,
+        detector: ObjectDetector,
+        gpu: GpuMonitor,
         log: LatencyLog,
         sampling: Sampling,
         run_info: dict,
     ) -> None:
         self.ws = ws
         self.vlm = vlm
+        self.detector = detector
+        self.gpu = gpu
         self.log = log
         self.sampling = sampling
         self.run_info = run_info  # model, versions, git: for the report
@@ -118,6 +137,7 @@ class Session:
         tasks = [
             asyncio.create_task(self.receive()),
             asyncio.create_task(self.vlm_worker()),
+            asyncio.create_task(self.gpu_worker()),
         ]
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -142,6 +162,8 @@ class Session:
                 "type": "state",
                 "sample_fps": self.sampling.sample_fps,
                 "window_s": self.sampling.window_s,
+                "detector": self.sampling.detector,
+                "detector_model": self.detector.model_name,
                 "model": self.vlm.model,
                 "report_dir": project_path(self.report_dir),
             }
@@ -203,7 +225,8 @@ class Session:
         await self.send_sample(segment, offer)
 
     async def handle_text(self, message: str) -> None:
-        """{"type": "set", "sample_fps": 8} or {"type": "set", "window_s": 2}."""
+        """{"type": "set", "sample_fps": 8}, {"type": "set", "window_s": 2} or
+        {"type": "set", "detector": false}."""
         try:
             data = json.loads(message)
         except json.JSONDecodeError:
@@ -214,10 +237,20 @@ class Session:
             self.sampling.sample_fps = data["sample_fps"]
         elif data.get("window_s") in config.WINDOW_CHOICES:
             self.sampling.window_s = data["window_s"]
+        elif isinstance(data.get("detector"), bool):
+            self.sampling.detector = data["detector"]
         else:
             return
-        self.log.write("set", sample_fps=self.sampling.sample_fps, window_s=self.sampling.window_s)
-        print(f"Sampling: {self.sampling.sample_fps} fps x {self.sampling.window_s} s")
+        self.log.write(
+            "set",
+            sample_fps=self.sampling.sample_fps,
+            window_s=self.sampling.window_s,
+            detector=self.sampling.detector,
+        )
+        print(
+            f"Sampling: {self.sampling.sample_fps} fps x {self.sampling.window_s} s, "
+            f"detector {'on' if self.sampling.detector else 'off'}"
+        )
         await self.send_state()
 
     async def vlm_worker(self) -> None:
@@ -237,12 +270,48 @@ class Session:
             self.last_called_id = frames[-1].frame_id
             await self.run_call(frames, fps, window_s)
 
+    async def gpu_worker(self) -> None:
+        """GPU panel on the laptop: one "gpu" message every GPU_STATS_S."""
+        while True:
+            stats = await asyncio.to_thread(self.gpu.read)
+            await self.send({"type": "gpu", **stats})
+            await asyncio.sleep(config.GPU_STATS_S)
+
+    def detect_and_draw(
+        self, frames: list[Frame]
+    ) -> tuple[list[Frame], list[list[Detection]], float, float]:
+        """YOLOE on the frames of a call; the frames with boxes drawn, as the VLM gets them.
+
+        Returns (boxed frames, detections per frame, YOLOE batch ms, whole step ms).
+        """
+        start = time.perf_counter()
+        images = [decode(frame.jpeg) for frame in frames]
+        detections, detect_ms = self.detector.detect(images)
+        boxed = [
+            Frame(
+                frame.frame_id,
+                frame.ts_ms,
+                encode(draw_detections(image, dets, config.BOX_COLORS, config.BOX_THICKNESS)),
+            )
+            for frame, image, dets in zip(frames, images, detections, strict=True)
+        ]
+        return boxed, detections, detect_ms, (time.perf_counter() - start) * 1000
+
     async def run_call(self, frames: list[Frame], fps: int, window_s: int) -> None:
         epoch = self.motion_epoch
         call_id = self.log.calls + 1
+        detector_on = self.sampling.detector
+        detections: list[list[Detection]] | None = None
+        detect_ms = detector_ms = None
+        if detector_on:
+            frames, detections, detect_ms, detector_ms = await asyncio.to_thread(
+                self.detect_and_draw, frames
+            )
         call = await asyncio.to_thread(
-            self.vlm.classify_clip, [frame.jpeg for frame in frames], fps
+            self.vlm.classify_clip, [frame.jpeg for frame in frames], fps, detector_on
         )
+        if detections is not None and call.action != "error":
+            call.object = touched_object(detections, config.DETECTOR_TOUCH_MARGIN)
         # A call that ends after motion stopped (or stopped and started again) does not count.
         stale = epoch != self.motion_epoch or not self.motion_on.is_set()
         voted, segment, offer = False, None, None
@@ -256,7 +325,9 @@ class Session:
                 frame_id=self.last_frame_id,
             )
             if voted:  # same calls as the smoother's last SMOOTH_CALLS votes
-                self.recent_calls.append(RecentCall(call_id, frames, fps, window_s, call, voted))
+                self.recent_calls.append(
+                    RecentCall(call_id, frames, fps, window_s, call, voted, detector_on)
+                )
             offer = self.finish_segment(segment)  # the action that ended, before a new one opens
             opened = self.smoother.open_segment
             if opened is not None and opened.deciding_call_id == call_id:
@@ -271,6 +342,9 @@ class Session:
                 "latency_ms": call.latency_ms,
                 "sample_fps": fps,
                 "window_s": window_s,
+                "t": time.time(),  # answer time: for the latency of each sampled action
+                "detector": detector_on,
+                "detect_ms": detect_ms,
             }
         )
 
@@ -286,6 +360,15 @@ class Session:
             stale=stale,
             voted=voted,
             shown=display.action,
+            detector=detector_on,
+            detect_ms=round(detect_ms, 2) if detect_ms is not None else None,
+            detector_step_ms=round(detector_ms, 2) if detector_ms is not None else None,
+            object_source="detector" if detector_on else "vlm",
+            detections=(
+                [[det.as_dict() for det in dets] for dets in detections]
+                if detections is not None
+                else None
+            ),
             **call.as_dict(),
         )
         if call.action == "error":
@@ -301,6 +384,10 @@ class Session:
                 "latency_ms": round(call.latency_ms, 1),
                 "num_frames": len(frames),
                 "voted": voted,
+                "detector": detector_on,
+                "detect_ms": round(detect_ms, 1) if detect_ms is not None else None,
+                # boxes of the newest frame, for the laptop window (frame size = client size)
+                "boxes": [det.as_dict() for det in detections[-1]] if detections else None,
             }
         )
         if not stale:
@@ -326,6 +413,7 @@ class Session:
             frames=deciding.frames,
             fps=deciding.fps,
             window_s=deciding.window_s,
+            detector=deciding.detector,
             deciding={"call_id": deciding.call_id, **deciding.call.as_dict()},
             majority=majority,
         )
@@ -446,26 +534,57 @@ def make_vlm() -> VideoVLM:
     )
 
 
-def warm_up(vlm: VideoVLM, log: LatencyLog) -> bool:
-    """One call with 2 gray frames: checks vLLM and the video input before the laptop connects."""
-    blank = np.full((480, 640, 3), 128, np.uint8)
-    jpeg = cv2.imencode(".jpg", blank)[1].tobytes()
-    call = vlm.classify_clip([jpeg, jpeg], config.SAMPLE_FPS)
-    log.write("warmup", **call.as_dict())
-    if call.action == "error":
-        print(f"VLM warm-up failed: {call.error}", file=sys.stderr)
+def make_detector() -> ObjectDetector | None:
+    """Load YOLOE once (feature 08). None, with a message, if it cannot be loaded."""
+    try:
+        return ObjectDetector(
+            model_path=config.YOLOE_MODEL,
+            hand_prompt=config.DETECTOR_HAND,
+            object_prompts=config.DETECTOR_OBJECTS,
+            conf=config.DETECTOR_CONF,
+            imgsz=config.DETECTOR_IMGSZ,
+            device=config.DETECTOR_DEVICE,
+        )
+    except Exception as err:  # ultralytics missing, no weights, no CUDA
+        print(f"Cannot load the detector {config.YOLOE_MODEL}: {err}", file=sys.stderr)
         print(
-            f"Check: vLLM runs at {config.VLLM_BASE_URL} (scripts/serve_vllm.sh) and serves "
-            f"{config.VLM_MODEL}.",
+            'Check: pip install -e ".[server]" in myenv (ultralytics, torch with CUDA) and the '
+            "YOLOE weights in models/yoloe/ (see README).",
             file=sys.stderr,
         )
-        return False
-    print(f"VLM warm-up: {call.latency_ms:.0f} ms, {call.prompt_tokens} prompt tokens")
+        return None
+
+
+def warm_up(vlm: VideoVLM, detector: ObjectDetector, log: LatencyLog) -> bool:
+    """YOLOE on a gray frame, then one VLM call with 2 gray frames per prompt (plain, boxes):
+    checks vLLM and the video input before the laptop connects."""
+    detect_ms = detector.warm_up()
+    log.write("warmup_detector", model=detector.model_name, detect_ms=round(detect_ms, 2))
+    print(f"Detector warm-up ({detector.model_name}): {detect_ms:.0f} ms")
+    blank = np.full((480, 640, 3), 128, np.uint8)
+    jpeg = cv2.imencode(".jpg", blank)[1].tobytes()
+    for boxes in (False, True):
+        call = vlm.classify_clip([jpeg, jpeg], config.SAMPLE_FPS, boxes)
+        log.write("warmup", boxes=boxes, **call.as_dict())
+        if call.action == "error":
+            print(f"VLM warm-up failed: {call.error}", file=sys.stderr)
+            print(
+                f"Check: vLLM runs at {config.VLLM_BASE_URL} (scripts/serve_vllm.sh) and serves "
+                f"{config.VLM_MODEL}.",
+                file=sys.stderr,
+            )
+            return False
+        prompt = "boxes" if boxes else "plain"
+        print(
+            f"VLM warm-up ({prompt}): {call.latency_ms:.0f} ms, {call.prompt_tokens} prompt tokens"
+        )
     return True
 
 
-async def serve_forever(vlm: VideoVLM, log: LatencyLog, run_info: dict) -> None:
-    sampling = Sampling(config.SAMPLE_FPS, config.WINDOW_S)
+async def serve_forever(
+    vlm: VideoVLM, detector: ObjectDetector, gpu: GpuMonitor, log: LatencyLog, run_info: dict
+) -> None:
+    sampling = Sampling(config.SAMPLE_FPS, config.WINDOW_S, config.DETECTOR_ENABLED)
     busy = False
 
     async def handler(ws: ServerConnection) -> None:
@@ -474,7 +593,7 @@ async def serve_forever(vlm: VideoVLM, log: LatencyLog, run_info: dict) -> None:
             await ws.close(1013, "another laptop is connected")
             return
         busy = True
-        session = Session(ws, vlm, log, sampling, run_info)
+        session = Session(ws, vlm, detector, gpu, log, sampling, run_info)
         print(f"Laptop connected: {ws.remote_address}")
         log.write("connect", remote=str(ws.remote_address))
         try:
@@ -500,17 +619,29 @@ async def serve_forever(vlm: VideoVLM, log: LatencyLog, run_info: dict) -> None:
 
 def main() -> None:
     vlm = make_vlm()
+    detector = make_detector()
+    if detector is None:
+        sys.exit(1)
+    gpu = GpuMonitor(config.GPU_INDEX, config.VLLM_METRICS_URL)
+    if gpu.init_error:
+        print(f"GPU panel without NVML numbers: {gpu.init_error}", file=sys.stderr)
     log = LatencyLog(config.LOG_DIR, prefix=LOG_PREFIX)
     print(f"Log file: {log.path}")
-    run_info = {**vlm.describe(), "git": git_version()}
+    run_info = {
+        **vlm.describe(),
+        "detector_model": detector.model_name,
+        "gpu_name": gpu.name,
+        "git": git_version(),
+    }
     log.write("run_start", **run_info, config=config_values())
     try:
-        if not warm_up(vlm, log):
+        if not warm_up(vlm, detector, log):
             sys.exit(1)
-        asyncio.run(serve_forever(vlm, log, run_info))
+        asyncio.run(serve_forever(vlm, detector, gpu, log, run_info))
     except KeyboardInterrupt:
         pass
     finally:
+        gpu.close()
         log.close()
         print(f"Stopped. {log.calls} VLM calls in {log.path}")
 

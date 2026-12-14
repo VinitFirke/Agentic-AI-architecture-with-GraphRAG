@@ -54,3 +54,18 @@ def draw_text(
     font = cv2.FONT_HERSHEY_SIMPLEX
     cv2.putText(image, text, position, font, scale, (0, 0, 0), 4, cv2.LINE_AA)
     cv2.putText(image, text, position, font, scale, color, 2, cv2.LINE_AA)
+
+
+def draw_boxes(
+    image: np.ndarray,
+    boxes: list[dict],
+    colors: dict[str, tuple[int, int, int]],
+) -> None:
+    """Detector boxes {"label", "confidence", "box": [x1, y1, x2, y2]} onto `image` (in place).
+    The box coordinates are pixels of the frame that was sent (same size as `image`)."""
+    for item in boxes:
+        color = colors.get(item["label"], (255, 255, 255))
+        x1, y1, x2, y2 = item["box"]
+        cv2.rectangle(image, (x1, y1), (x2, y2), color, 2, cv2.LINE_AA)
+        text = f"{item['label'].replace('_', ' ')} {item['confidence']:.0%}"
+        draw_text(image, text, (x1 + 2, max(y1 - 6, 14)), color, scale=0.45)

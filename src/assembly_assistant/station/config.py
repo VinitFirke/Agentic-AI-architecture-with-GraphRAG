@@ -51,3 +51,7 @@ JPEG_QUALITY = 80  # 0 to 100
 FPS_KEY = "f"  # VLM sampling fps: next value of FPS_CHOICES (2 / 4 / 8)
 WINDOW_KEY = "w"  # VLM window: next value of WINDOW_CHOICES (2 / 3 / 4 s)
 SAMPLE_BANNER_S = 3.0  # how long "SAMPLED for report" stays on screen (feature 07)
+DETECTOR_KEY = "d"  # YOLOE detector before the VLM on/off (feature 08)
+BOX_FADE_S = 1.0  # boxes of the last call disappear this long after it (no calls in PAUSE)
+GPU_PANEL_WIDTH = 230  # px, left side: kiserver GPU memory and KV-cache bars (feature 08)
+GPU_STALE_S = 3.0  # no "gpu" message for this long: the panel says so

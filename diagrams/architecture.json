@@ -3,7 +3,7 @@
   "diagram_type": "architecture",
   "meta": {
     "title": "Assembly Assistant: hand tracking and video action recognition",
-    "subtitle": "Features 01-02: local station app (camera, MediaPipe, FPS). Feature 06: laptop video client + kiserver video action server (pixel motion check, uniform fps sampling, one video per call to Qwen3.5-9B on vLLM, majority-of-3 label, history, JSONL log). Feature 07: confidence threshold, stratified reservoir sampling of finished actions, evaluation report with frame ablation",
+    "subtitle": "Features 01-02: local station app (camera, MediaPipe, FPS). Feature 06: laptop video client + kiserver video action server (pixel motion check, uniform fps sampling, one video per call to Qwen3.5-9B on vLLM, majority-of-3 label, history, JSONL log). Feature 07: confidence threshold, stratified reservoir sampling of finished actions, evaluation report with frame ablation. Feature 08: YOLOE detector before the VLM (boxes drawn on the frames, object from the detector, d key on/off), GPU panel (NVML + vLLM KV cache), 6 fps x 3 s, ablation drops frame pairs, p50/p99 per sample",
     "output": "architecture.html",
     "quality_profile": "standard",
     "feedback_links": false
@@ -90,7 +90,7 @@
       "sublabel": "station/video_client.py",
       "tag": "laptop",
       "emphasis": true,
-      "explanation": "Laptop entry. Starts the D435 at 640x480, sends every frame as JPEG, draws the stable label (e.g. PUSH - cube 82%) or PAUSE, the history of finished actions (* = in the report sample), a 3 s banner 'SAMPLED for report', and two status lines (fps x window; motion, last call, raw answer, 'below 70%'). Keys: q quit, f fps 2/4/8, w window 2/3/4 s (choices from server/config.py)."
+      "explanation": "Laptop entry. Starts the D435 at 640x480, sends every frame as JPEG, draws the stable label (e.g. PUSH - cube 82%) or PAUSE, the history of finished actions (* = in the report sample), a 3 s banner 'SAMPLED for report', and two status lines (fps x window; motion, last call, raw answer, 'below 70%'). Keys: q quit, f fps 2/4/6/8, w window 2/3/4 s (choices from server/config.py). Feature 08: key d switches the detector, the boxes of the newest call are drawn for 1 s, and a GPU panel (memory and KV-cache bars) is on the left."
     },
     {
       "id": "video_server",
@@ -99,7 +99,7 @@
       "sublabel": "server/video_action_app.py",
       "tag": "kiserver",
       "emphasis": true,
-      "explanation": "WebSocket server on 127.0.0.1:8766, one laptop at a time. Keeps the last 4 s of frames and runs the motion check on each frame. While motion is on, a VLM worker runs back-to-back calls with the newest window; motion off = PAUSE and no calls. Keeps the deciding call's frames of the shown action, offers each finished action to the reservoir, sends state, call, display and sample messages, and starts the report when the laptop leaves."
+      "explanation": "WebSocket server on 127.0.0.1:8766, one laptop at a time. Keeps the last 4 s of frames and runs the motion check on each frame. While motion is on, a VLM worker runs back-to-back calls with the newest window; motion off = PAUSE and no calls. Keeps the deciding call's frames of the shown action, offers each finished action to the reservoir, sends state, call, display and sample messages, and starts the report when the laptop leaves. Feature 08: when the detector is on (laptop key d), the sampled frames go through ObjectDetector first; the VLM gets the boxed frames and names only the action, the object comes from the detector. A gpu task sends GpuMonitor numbers every second."
     },
     {
       "id": "motion",
@@ -113,7 +113,7 @@
       "type": "backend",
       "label": "Sampler",
       "sublabel": "server/sampler.py",
-      "explanation": "sample_uniform(window, fps, window_s): frames nearest to t_now - k/fps, oldest first, no frame used twice, always an even count (Qwen temporal patch = 2). Start: 4 fps x 3 s = 12 frames."
+      "explanation": "sample_uniform(window, fps, window_s): frames nearest to t_now - k/fps, oldest first, no frame used twice, always an even count (Qwen temporal patch = 2). Start: 6 fps x 3 s = 18 frames."
     },
     {
       "id": "smoother",
@@ -138,6 +138,29 @@
       "explanation": "Prompt text only: PROMPT_VERSION (video_action.v1), SYSTEM_PROMPT, USER_TEXT."
     },
     {
+      "id": "detector",
+      "type": "backend",
+      "label": "ObjectDetector",
+      "sublabel": "perception/detector.py",
+      "tag": "YOLOE",
+      "explanation": "The only module that imports Ultralytics. YOLOE with the text classes hand, cube, cylinder, rectangular block runs on the sampled frames of a call as one batch; draw_detections() draws the boxes on the frames the VLM gets; touched_object() picks the object a hand overlaps in most frames."
+    },
+    {
+      "id": "yoloe_model",
+      "type": "database",
+      "label": "YOLOE weights",
+      "sublabel": "models/yoloe/",
+      "explanation": "yoloe-26m-seg.pt (YOLOE_MODEL in server/config.py), loaded once when the server starts; the server exits with a message if it cannot be loaded."
+    },
+    {
+      "id": "gpu_monitor",
+      "type": "backend",
+      "label": "GpuMonitor",
+      "sublabel": "perception/gpu_monitor.py",
+      "tag": "NVML",
+      "explanation": "Reads the GPU name, utilization and the memory of our own processes with NVML (nvidia-ml-py, psutil for the user), and vLLM's KV-cache use from /metrics. The server sends it to the laptop as a gpu message every second."
+    },
+    {
       "id": "vllm",
       "type": "external",
       "label": "vLLM",
@@ -156,7 +179,7 @@
       "type": "backend",
       "label": "Report",
       "sublabel": "evaluation/report.py",
-      "explanation": "Runs in a thread after the laptop disconnects. For each sample: frame ablation (full clip again, then one frame pair hidden per call; confidence drop per pair), a grid image of the deciding call's frames (top-2 pairs in red), and report.md with procedure, summary per label, sampling method and samples, in logs/eval_<time>/ (one folder per laptop session)."
+      "explanation": "Runs in a thread after the laptop disconnects. For each sample: frame ablation (full clip again, then one frame pair dropped per call; confidence drop per pair), a grid image of the deciding call's frames (top-2 pairs in red), and report.md with procedure, summary per label, latency p50/p99 (per sample and split by detector on/off), sampling method and samples, in logs/eval_<time>/ (one folder per laptop session)."
     }
   ],
   "boundaries": [
@@ -167,8 +190,8 @@
     },
     {
       "kind": "region",
-      "label": "kiserver: assembly_assistant.server + evaluation",
-      "wraps": ["video_server", "motion", "sampler", "smoother", "videovlm", "prompts", "log", "reservoir", "report"]
+      "label": "kiserver: assembly_assistant.server + evaluation + perception",
+      "wraps": ["video_server", "motion", "sampler", "smoother", "videovlm", "prompts", "log", "reservoir", "report", "detector", "yoloe_model", "gpu_monitor"]
     }
   ],
   "connections": [
@@ -185,7 +208,7 @@
     { "id": "vc-frames", "from": "camera", "to": "video_client", "label": "640x480 frames", "variant": "emphasis" },
     { "id": "vc-wire", "from": "video_client", "to": "wire", "label": "pack_frame" },
     { "id": "vc-upload", "from": "video_client", "to": "video_server", "label": "JPEG via SSH tunnel", "variant": "emphasis" },
-    { "id": "vs-results", "from": "video_server", "to": "video_client", "label": "display, sample", "variant": "emphasis" },
+    { "id": "vs-results", "from": "video_server", "to": "video_client", "label": "display, sample, boxes, gpu", "variant": "emphasis" },
     { "id": "vs-wire", "from": "video_server", "to": "wire", "label": "unpack_frame" },
     { "id": "vs-motion", "from": "video_server", "to": "motion", "label": "update" },
     { "id": "vs-sampler", "from": "video_server", "to": "sampler", "label": "sample_uniform" },
@@ -199,6 +222,11 @@
     { "id": "vc-show", "from": "video_client", "to": "window", "label": "live frame + label" },
     { "id": "vs-reservoir", "from": "video_server", "to": "reservoir", "label": "offer" },
     { "id": "vs-report", "from": "video_server", "to": "report", "label": "at disconnect" },
-    { "id": "vlm-report", "from": "videovlm", "to": "report", "label": "ablation answers" }
+    { "id": "vlm-report", "from": "videovlm", "to": "report", "label": "ablation answers" },
+    { "id": "vs-detector", "from": "video_server", "to": "detector", "label": "detect + draw", "variant": "emphasis" },
+    { "id": "load-yoloe", "from": "yoloe_model", "to": "detector", "label": "load at start" },
+    { "id": "vs-gpu", "from": "video_server", "to": "gpu_monitor", "label": "read every 1 s" },
+    { "id": "gpu-metrics", "from": "gpu_monitor", "to": "vllm", "label": "/metrics KV cache", "variant": "dashed" },
+    { "id": "vc-overlays", "from": "video_client", "to": "overlays", "label": "draw_boxes" }
   ]
 }

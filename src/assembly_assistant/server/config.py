@@ -1,4 +1,4 @@
-"""Server settings for features 06 and 07 (video action recognition on kiserver, report).
+"""Server settings for features 06-08 (video action recognition on kiserver, report, YOLOE).
 
 Plain constants, no logic.
 """
@@ -22,9 +22,9 @@ VLM_TOP_LOGPROBS = 5
 
 # Sampling: uniform, fixed fps over the newest window (server/sampler.py).
 # fps x window frames per call; the keys f and w on the laptop switch them live.
-SAMPLE_FPS = 4
+SAMPLE_FPS = 6  # feature 08: 6 fps x 3 s = 18 frames per call
 WINDOW_S = 3
-FPS_CHOICES = (2, 4, 8)
+FPS_CHOICES = (2, 4, 6, 8)
 WINDOW_CHOICES = (2, 3, 4)
 BUFFER_MS = 4000  # frames kept on the server; must be >= the largest window
 
@@ -49,11 +49,39 @@ MIN_ACTION_CONFIDENCE = 0.70
 # logs/eval_<time>/ when the laptop disconnects
 SAMPLES_PER_LABEL = 3  # stratified reservoir sampling: up to 3 finished actions per label
 SAMPLE_SEED: int | None = None  # None = new seed from the clock (written in the report)
-ABLATION_ENABLED = True  # hide one frame pair at a time and ask the VLM again
-ABLATION_FILL = 128  # gray value of a hidden frame
+ABLATION_ENABLED = True  # drop one frame pair at a time and ask the VLM again
 ABLATION_MARK_TOP = 2  # frame pairs with the largest confidence drop get a red border
-REPORT_COLUMNS = 4  # frames per row in the grid image
+REPORT_COLUMNS = 6  # frames per row in the grid image (6 fps: one row per second)
 REPORT_TILE_WIDTH = 320  # width of one frame in the grid image (height keeps the aspect)
+
+# Detector (feature 08, perception/detector.py): YOLOE (Ultralytics, open vocabulary) on the sampled
+# frames of each call, before the VLM. Boxes are drawn on the frames the VLM gets; the object
+# name comes from the detector. The laptop key d switches it on/off; this is the start value.
+DETECTOR_ENABLED = True
+YOLOE_MODEL = PROJECT_ROOT / "models" / "yoloe" / "yoloe-26m-seg.pt"
+DETECTOR_HAND = "hand"
+# Text prompt of each object class -> object label of the VLM schema
+DETECTOR_OBJECTS = {
+    "cube": "cube",
+    "cylinder": "cylinder",
+    "rectangular block": "rectangular_block",
+}
+DETECTOR_CONF = 0.25  # minimum box confidence
+DETECTOR_TOUCH_MARGIN = 10  # px: a hand box grown by this touches an object box it overlaps
+DETECTOR_IMGSZ = 640
+DETECTOR_DEVICE = "cuda:0"
+BOX_COLORS = {  # BGR, drawn on the VLM frames and on the laptop
+    "hand": (0, 255, 255),  # yellow
+    "cube": (255, 120, 0),  # blue
+    "cylinder": (0, 200, 0),  # green
+    "rectangular_block": (255, 0, 255),  # magenta
+}
+BOX_THICKNESS = 2
+
+# GPU panel (feature 08, perception/gpu_monitor.py): sent to the laptop every GPU_STATS_S
+GPU_INDEX = 0
+GPU_STATS_S = 1.0
+VLLM_METRICS_URL = VLLM_BASE_URL.removesuffix("/v1") + "/metrics"  # vllm:kv_cache_usage_perc
 
 # Log (logs/ is in .gitignore)
 LOG_DIR = PROJECT_ROOT / "logs"

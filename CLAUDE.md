@@ -2,7 +2,7 @@
 
 ## Diagrams
 
-- The UML diagrams (one per subpackage: server, evaluation, station + top-level modules) are
+- The UML diagrams (one per subpackage: server, evaluation, perception, station + top-level modules) are
   generated from `src/assembly_assistant` by `tools/diagrams/build_uml.py`. Do not edit them by
   hand. A part may have at most 13 rows of 3 boxes; if one gets too big, split it further.
 - `diagrams/architecture.json` is the hand-written architecture diagram (Archify `architecture`

@@ -1,12 +1,14 @@
-"""Video client (features 06, 07): camera and window on the laptop, Qwen3.5-9B on kiserver.
+"""Video client (features 06-08): camera and window on the laptop, Qwen3.5-9B on kiserver.
 
 Run with:  python -m assembly_assistant.station.video_client
 First start vLLM (scripts/serve_vllm.sh) and  python -m assembly_assistant.server.video_action_app
 on kiserver, then open the tunnel:  ssh -N -L 8766:127.0.0.1:8766 <user>@kiserver
 
-Keys: q quit, f sampling fps (2 / 4 / 8), w window (2 / 3 / 4 s).
+Keys: q quit, f sampling fps (2 / 4 / 6 / 8), w window (2 / 3 / 4 s), d detector on/off.
 Feature 07: actions sampled for the evaluation report get a banner and a * in the history; the
 report is written on kiserver when this client quits.
+Feature 08: the boxes of the YOLOE detector (newest frame of each call) and a GPU panel
+(kiserver GPU, memory of our processes, vLLM KV cache).
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import ClientConnection, connect
 
 from assembly_assistant.server.config import (
+    BOX_COLORS,
     FPS_CHOICES,
     HISTORY_LEN,
     MIN_ACTION_CONFIDENCE,
@@ -31,10 +34,12 @@ from assembly_assistant.server.config import (
 )
 from assembly_assistant.server.sampler import frame_count
 from assembly_assistant.station import config
+from assembly_assistant.station.ui.overlays import draw_boxes
 from assembly_assistant.station.ui.panels import (
     FpsCounter,
     draw_action_label,
     draw_fps,
+    draw_gpu_panel,
     draw_history,
     draw_lines,
 )
@@ -63,6 +68,9 @@ class ServerResults:
         self.lock = threading.Lock()
         self.state: dict = {}
         self.call: dict | None = None  # newest "call" message
+        self.call_time = 0.0  # perf_counter time of the newest "call" message
+        self.gpu: dict | None = None  # newest "gpu" message
+        self.gpu_time = 0.0
         self.display: dict | None = None  # newest "display" message
         self.history: deque[dict] = deque(maxlen=HISTORY_LEN)  # finished actions, newest first
         self.sampled: set[float] = set()  # start times of the actions in the report sample now
@@ -81,6 +89,10 @@ def receive_loop(ws: ClientConnection, results: ServerResults) -> None:
                     results.state = data
                 elif kind == "call":
                     results.call = data
+                    results.call_time = time.perf_counter()
+                elif kind == "gpu":
+                    results.gpu = data
+                    results.gpu_time = time.perf_counter()
                 elif kind == "display":
                     results.display = data
                     if data.get("segment"):
@@ -157,7 +169,8 @@ def main() -> None:
     pipeline = start_camera()
     print(
         f"Connected to {config.SERVER_WS_URL}. Keys: '{config.FPS_KEY}' fps, "
-        f"'{config.WINDOW_KEY}' window, '{config.QUIT_KEY}' quit."
+        f"'{config.WINDOW_KEY}' window, '{config.DETECTOR_KEY}' detector, "
+        f"'{config.QUIT_KEY}' quit."
     )
     try:
         run_loop(pipeline, ws, results)
@@ -205,6 +218,9 @@ def run_loop(pipeline: rs.pipeline, ws: ClientConnection, results: ServerResults
 
             with results.lock:
                 state, call, display = results.state, results.call, results.display
+                call_age = time.perf_counter() - results.call_time
+                gpu = results.gpu
+                gpu_stale = time.perf_counter() - results.gpu_time > config.GPU_STALE_S
                 history = list(results.history)
                 sampled = set(results.sampled)
                 banner = results.banner
@@ -216,6 +232,9 @@ def run_loop(pipeline: rs.pipeline, ws: ClientConnection, results: ServerResults
             if banner is not None and time.perf_counter() > banner[1]:
                 banner = None
             view = render(image, state, call, display, history, sampled, banner)
+            if call and call.get("boxes") and call_age < config.BOX_FADE_S:
+                draw_boxes(view, call["boxes"], BOX_COLORS)
+            draw_gpu_panel(view, gpu, config.GPU_PANEL_WIDTH, gpu_stale)
             fps = fps_counter.tick()
             if config.SHOW_FPS:
                 draw_fps(view, fps, config.LABEL_COLOR)
@@ -230,6 +249,8 @@ def run_loop(pipeline: rs.pipeline, ws: ClientConnection, results: ServerResults
             elif key == ord(config.WINDOW_KEY) and state:
                 value = next_choice(WINDOW_CHOICES, state["window_s"])
                 ws.send(json.dumps({"type": "set", "window_s": value}))
+            elif key == ord(config.DETECTOR_KEY) and state:
+                ws.send(json.dumps({"type": "set", "detector": not state.get("detector")}))
     except KeyboardInterrupt:
         pass
 
@@ -286,10 +307,14 @@ def render(
     lines = []
     if state:
         fps, window_s = state["sample_fps"], state["window_s"]
-        lines.append(f"{fps} fps x {window_s} s = {frame_count(fps, window_s)} frames")
+        detector = "detector ON" if state.get("detector") else "detector OFF"
+        lines.append(f"{fps} fps x {window_s} s = {frame_count(fps, window_s)} frames | {detector}")
     parts = ["motion on" if display and display["motion"] else "motion off"]
     if call is not None:
-        parts.append(f"call #{call['call_id']} {call['latency_ms'] / 1000:.2f} s")
+        timing = f"call #{call['call_id']} {call['latency_ms'] / 1000:.2f} s"
+        if call.get("detect_ms") is not None:
+            timing += f" (+YOLOE {call['detect_ms']:.0f} ms)"
+        parts.append(timing)
         raw = call["action"]
         if call["confidence"] is not None:
             raw += f" {call['confidence']:.0%}"

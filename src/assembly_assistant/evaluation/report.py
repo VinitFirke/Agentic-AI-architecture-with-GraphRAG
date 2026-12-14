@@ -1,4 +1,5 @@
-"""Evaluation report (feature 07): sampled actions, their frames, confidence and frame ablation.
+"""Evaluation report (features 07, 08): sampled actions, their frames, confidence, frame
+ablation (one frame pair dropped at a time) and the VLM call latency p50 / p99 of each action.
 
 Built on kiserver when the laptop disconnects: logs/eval_<time>/report.md + one grid image per
 sample. Written for a team meeting: procedure first, then the numbers, then the samples.
@@ -33,6 +34,7 @@ class Sample:
     window_s: int
     deciding: dict  # VlmCall.as_dict() of the deciding call, plus call_id
     majority: list[dict]  # voting calls with this label: call_id, action, confidence, voted
+    detector: bool = False  # feature 08: frames have detector boxes, prompt v2
 
 
 def build_report(
@@ -70,22 +72,21 @@ def build_report(
 
 
 def ablate(vlm: VideoVLM, sample: Sample) -> dict:
-    """Hide one frame pair at a time (gray frames) and ask again with the same fps.
+    """Drop one frame pair at a time and ask again with the same fps and the same prompt.
 
-    Qwen merges 2 frames into one time step, so a pair is the smallest unit. Each answer gives
-    the probability of the sample's label. The drop is measured against a re-run of the full
-    clip under the same conditions (baseline).
+    Qwen merges 2 frames into one time step, so a pair is the smallest unit. The clip without
+    the pair is 2 frames shorter, and the frames after the gap move earlier in time. Each answer
+    gives the probability of the sample's label. The drop is measured against a re-run of the
+    full clip under the same conditions (baseline).
     """
     label = sample.segment.action
     jpegs = [frame.jpeg for frame in sample.frames]
-    gray = gray_jpeg(jpegs[0])
-    baseline = vlm.classify_clip(jpegs, sample.fps)
+    baseline = vlm.classify_clip(jpegs, sample.fps, sample.detector)
     base = label_prob(baseline.as_dict(), label)
     pairs = []
     for pair in range(len(jpegs) // 2):
-        hidden = list(jpegs)
-        hidden[2 * pair] = hidden[2 * pair + 1] = gray
-        call = vlm.classify_clip(hidden, sample.fps)
+        kept = jpegs[: 2 * pair] + jpegs[2 * pair + 2 :]
+        call = vlm.classify_clip(kept, sample.fps, sample.detector)
         prob = label_prob(call.as_dict(), label)
         drop = None if prob is None or base is None else round(base - prob, 4)
         frames = (2 * pair + 1, 2 * pair + 2)
@@ -110,13 +111,6 @@ def label_prob(call: dict, label: str) -> float | None:
     if call["action"] == "error" or call.get("label_probs") is None:
         return None
     return call["label_probs"].get(label, 0.0)
-
-
-def gray_jpeg(like: bytes) -> bytes:
-    image = cv2.imdecode(np.frombuffer(like, np.uint8), cv2.IMREAD_COLOR)
-    height, width = image.shape[:2] if image is not None else (480, 640)
-    gray = np.full((height, width, 3), config.ABLATION_FILL, np.uint8)
-    return cv2.imencode(".jpg", gray)[1].tobytes()
 
 
 # --- Grid image -------------------------------------------------------------------------------
@@ -192,6 +186,35 @@ def mean(values: list[float]) -> float | None:
     return statistics.fmean(values) if values else None
 
 
+def percentile(values: list[float], q: float) -> float | None:
+    """Nearest-rank percentile (q in 0..100): the smallest value with at least q % of the
+    values at or below it. With few values, p99 is the largest value."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    rank = max(math.ceil(q / 100 * len(ordered)), 1)
+    return ordered[rank - 1]
+
+
+def seconds(ms: float | None) -> str:
+    return "–" if ms is None else f"{ms / 1000:.2f} s"
+
+
+def millis(ms: float | None) -> str:
+    return "–" if ms is None else f"{ms:.0f} ms"
+
+
+def action_calls(segment: Segment, calls: list[dict]) -> list[dict]:
+    """The live calls of an action: answered from the decision start (motion on or the last
+    label change) to the end of the action."""
+    since = segment.start - segment.time_to_decision_s
+    return [
+        c
+        for c in calls
+        if not c["stale"] and c.get("t") is not None and since <= c["t"] <= segment.end
+    ]
+
+
 def markdown(
     results: list[tuple[int, Sample, dict | None, str]],
     counts: dict[str, int],
@@ -223,7 +246,16 @@ def markdown(
     add("| --- | --- |")
     add(f"| Session | {clock(started)} → {clock(ended)} ({(ended - started) / 60:.1f} min) |")
     add(f"| Model | {info['model']} (vLLM {info.get('vllm_version')}) |")
-    add(f"| Prompt | {info['prompt_version']} |")
+    add(
+        f"| Prompt | {info['prompt_version']} (detector off), "
+        f"{info.get('prompt_version_boxes', '–')} (detector on) |"
+    )
+    with_detector = sum(1 for c in calls if c.get("detector"))
+    add(
+        f"| Detector | {info.get('detector_model', '–')} (YOLOE): on for {with_detector} of "
+        f"{len(calls)} calls. On = boxes drawn on the frames, the object from the detector, the "
+        "VLM names only the action |"
+    )
     add(f"| Code | git {info['git']} |")
     add(f"| VLM input | {sampling_text} (frames per call = fps × window) |")
     add(
@@ -235,7 +267,7 @@ def markdown(
         f"seed `{info['seed']}` |"
     )
     ablation_text = (
-        f"on: one frame pair hidden at a time (gray), top {config.ABLATION_MARK_TOP} pairs marked"
+        f"on: one frame pair dropped at a time, top {config.ABLATION_MARK_TOP} pairs marked"
         if config.ABLATION_ENABLED
         else "off"
     )
@@ -256,19 +288,25 @@ def markdown(
     add(
         "- **Grid image** = the frames of the **deciding call**: the call whose answer made the "
         "label appear on the screen. Oldest frame top left, newest (= *now*) bottom right; the "
-        "time is relative to the newest frame."
+        "time is relative to the newest frame. When the detector was on, the frames show its "
+        "boxes, exactly as the model saw them."
     )
     add(
         "- **Confidence** = the model's probability of the label (first token of the label, "
         "after the JSON rule, so only the 5 labels compete)."
     )
     add(
-        "- **Red frames** = the frame pairs whose hiding lowered the confidence most "
+        "- **Red frames** = the frame pairs whose removal lowered the confidence most "
         "(frame ablation, section 3). The decision depended on these frames."
     )
     add(
         "- **To judge a sample**: look at the grid. If the hands do not do the shown action "
         "(for example they only hover), the sample is a **false positive**."
+    )
+    add(
+        "- **Latency p50 / p99** of a sample = over the VLM calls of that action, from the "
+        "decision start (motion on or the last label change) to its end. With few calls, p99 is "
+        "the slowest call."
     )
     add("")
 
@@ -277,13 +315,14 @@ def markdown(
     add("```mermaid")
     add("flowchart LR")
     add('    CAM["D435<br/>30 fps"] --> MOT["Motion check<br/>(pixel difference)"]')
-    add('    MOT -->|"motion on"| VLM["VLM call<br/>fps × window frames<br/>as one video"]')
+    add('    MOT -->|"motion on"| DET["YOLOE boxes<br/>(detector on)"]')
+    add('    DET --> VLM["VLM call<br/>fps × window frames<br/>as one video"]')
     add(f'    VLM --> TH{{"action answer<br/>≥ {pct(threshold)}?"}}')
     add('    TH -->|"no: ignored"| LOG["JSONL log"]')
     add(f'    TH -->|"yes, or none"| MAJ["Majority of {config.SMOOTH_CALLS}"]')
     add('    MAJ --> ACT["Action shown<br/>on screen"]')
     add(f'    ACT --> RES["Stratified reservoir<br/>{config.SAMPLES_PER_LABEL} per label"]')
-    add('    RES --> ABL["Frame ablation<br/>one pair hidden per call"]')
+    add('    RES --> ABL["Frame ablation<br/>one pair dropped per call"]')
     add('    ABL --> REP["This report"]')
     add("```")
     add("")
@@ -291,10 +330,11 @@ def markdown(
         "**Frame ablation.** The model gets all frames as one video and gives one confidence for "
         "the whole video, not per frame. To see which frames mattered, the clip of each sample is "
         "sent again: once complete (baseline, same conditions), then once per frame pair with "
-        "that pair replaced by gray frames (Qwen merges 2 frames into one time step, so a pair is "
-        "the smallest unit). The **drop** = baseline confidence − confidence with the pair "
-        "hidden. A large drop means the decision depended on these frames. Note: gray frames are "
-        "unusual input; a small negative drop is noise."
+        "that pair **dropped** (Qwen merges 2 frames into one time step, so a pair is the "
+        "smallest unit). The **drop** = baseline confidence − confidence without the pair. A "
+        "large drop means the decision depended on these frames. Note: without a pair the clip "
+        "is 2 frames shorter at the same fps, so the frames after the gap move earlier in time; "
+        "a small negative drop is noise."
     )
     add("")
 
@@ -339,15 +379,32 @@ def markdown(
         ignored = len(group) - voted if answer in ACTIONS else 0
         conf = mean([c["confidence"] for c in group if c["confidence"] is not None])
         add(f"| {answer} | {len(group)} | {voted} | {ignored} | {pct(conf)} |")
-    latencies = sorted(c["latency_ms"] for c in calls)
-    if latencies:
-        p50 = latencies[len(latencies) // 2]
-        p90 = latencies[min(int(len(latencies) * 0.9), len(latencies) - 1)]
+    if calls:
         add("")
         add(
             f"{len(calls)} calls in total ({len(calls) - len(live)} ended after the motion "
-            f"stopped and were not used). Latency p50 {p50 / 1000:.2f} s, p90 {p90 / 1000:.2f} s."
+            "stopped and were not used)."
         )
+        add("")
+        add("### Latency (every call)")
+        add("")
+        add("| Calls | n | VLM call p50 | VLM call p99 | YOLOE batch p50 | YOLOE batch p99 |")
+        add("| --- | --- | --- | --- | --- | --- |")
+        groups = [
+            ("all", calls),
+            ("detector on", [c for c in calls if c.get("detector")]),
+            ("detector off", [c for c in calls if not c.get("detector")]),
+        ]
+        for name, group in groups:
+            if not group:
+                continue
+            vlm_ms = [c["latency_ms"] for c in group]
+            det_ms = [c["detect_ms"] for c in group if c.get("detect_ms") is not None]
+            add(
+                f"| {name} | {len(group)} | {seconds(percentile(vlm_ms, 50))} | "
+                f"{seconds(percentile(vlm_ms, 99))} | {millis(percentile(det_ms, 50))} | "
+                f"{millis(percentile(det_ms, 99))} |"
+            )
     add("")
 
     add("## 5. Sampling method")
@@ -385,12 +442,20 @@ def markdown(
             f"{pct(sample.deciding.get('confidence'))}"
         )
         add("")
-        add("| Started | Shown for | Frames per call | Calls to decision | Time to decision |")
-        add("| --- | --- | --- | --- | --- |")
+        own = action_calls(seg, calls)
+        own_ms = [c["latency_ms"] for c in own]
+        add(
+            "| Started | Shown for | Frames per call | Detector | Calls to decision "
+            "| Time to decision | VLM call latency p50 / p99 |"
+        )
+        add("| --- | --- | --- | --- | --- | --- | --- |")
         add(
             f"| {clock(seg.start)} | {seg.duration_s:.1f} s | {len(sample.frames)} "
-            f"({sample.fps} fps × {sample.window_s} s) | {seg.calls_to_decision} | "
-            f"{seg.time_to_decision_s:.1f} s ({seg.frames_to_decision} camera frames) |"
+            f"({sample.fps} fps × {sample.window_s} s) | {'on' if sample.detector else 'off'} | "
+            f"{seg.calls_to_decision} | "
+            f"{seg.time_to_decision_s:.1f} s ({seg.frames_to_decision} camera frames) | "
+            f"{seconds(percentile(own_ms, 50))} / {seconds(percentile(own_ms, 99))} "
+            f"({plural(len(own_ms), 'call')}) |"
         )
         add("")
         add(f"![Sample {number}: frames of the deciding call]({image})")
@@ -418,7 +483,7 @@ def markdown(
             )
             add("")
             header = " | ".join(f"{a}–{b}" for a, b in (p["frames"] for p in ablation["pairs"]))
-            add(f"| Frames hidden | {header} |")
+            add(f"| Frames dropped | {header} |")
             add("| --- |" + " --- |" * len(ablation["pairs"]))
             marked = set(ablation["marked"])
 

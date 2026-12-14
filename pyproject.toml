@@ -15,11 +15,16 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Only on kiserver: the VLM adapter (server/vlm.py), LangChain ChatOpenAI -> vLLM
+# Only on kiserver: the VLM adapter (server/vlm.py), LangChain ChatOpenAI -> vLLM;
+# YOLOE detector (perception/detector.py, needs torch with CUDA); GPU panel (perception/gpu_monitor.py)
 server = [
     "langchain-core",
     "langchain-openai",
     "pydantic",
+    "ultralytics",
+    "clip @ git+https://github.com/ultralytics/CLIP.git",  # YOLOE text prompts (else auto-installed)
+    "nvidia-ml-py",
+    "psutil",
 ]
 
 [tool.setuptools.packages.find]

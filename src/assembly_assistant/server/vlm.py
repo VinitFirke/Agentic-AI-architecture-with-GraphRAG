@@ -3,6 +3,8 @@ LangChain. The prompt text is in server/prompts.py.
 
 One call = one video: the sampled JPEGs as a vLLM JPEG sequence (data:video/jpeg;base64,f1,f2,...)
 with the sampling fps in media_io_kwargs, so Qwen knows the time of each frame.
+Feature 08: with boxes=True the frames have detector boxes; prompt v2, and the answer has only
+the action (the caller sets the object from the detector).
 """
 
 from __future__ import annotations
@@ -20,7 +22,14 @@ from langchain_core.runnables import Runnable
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel
 
-from assembly_assistant.server.prompts import PROMPT_VERSION, SYSTEM_PROMPT, USER_TEXT
+from assembly_assistant.server.prompts import (
+    PROMPT_VERSION,
+    PROMPT_VERSION_BOXES,
+    SYSTEM_PROMPT,
+    SYSTEM_PROMPT_BOXES,
+    USER_TEXT,
+    USER_TEXT_BOXES,
+)
 
 Action = Literal["pick_up", "place", "push", "rotate", "none"]
 ACTION_LABELS: tuple[str, ...] = ("pick_up", "place", "push", "rotate", "none")
@@ -31,6 +40,12 @@ class VideoResult(BaseModel):
     # action first: its value is the first value token of the answer (the confidence token)
     action: Action
     object: ObjectKind
+
+
+class ActionResult(BaseModel):
+    """Feature 08, detector on: the object comes from the detector."""
+
+    action: Action
 
 
 @dataclass
@@ -74,27 +89,32 @@ class VideoVLM:
             "timeout": timeout_s,
             "max_retries": 0,
         }
-        self._chains: dict[float, Runnable] = {}  # one chain per sampling fps
+        self._chains: dict[tuple[float, bool], Runnable] = {}  # per sampling fps and boxes
 
-    def _chain(self, fps: float) -> Runnable:
-        if fps not in self._chains:
+    def _chain(self, fps: float, boxes: bool) -> Runnable:
+        if (fps, boxes) not in self._chains:
             llm = ChatOpenAI(
                 **self._llm_kwargs,
                 extra_body={"media_io_kwargs": {"video": {"fps": fps}}},
             )
-            # json_schema = vLLM structured output: the answer must match VideoResult.
+            # json_schema = vLLM structured output: the answer must match the schema.
             # include_raw keeps the AIMessage with token counts and logprobs.
-            self._chains[fps] = llm.with_structured_output(
-                VideoResult, method="json_schema", include_raw=True
+            schema = ActionResult if boxes else VideoResult
+            self._chains[(fps, boxes)] = llm.with_structured_output(
+                schema, method="json_schema", include_raw=True
             )
-        return self._chains[fps]
+        return self._chains[(fps, boxes)]
 
-    def classify_clip(self, frames: list[bytes], fps: float) -> VlmCall:
-        """frames: JPEGs in time order, oldest first, taken at `fps` frames per second."""
-        messages = _messages(frames)
+    def classify_clip(self, frames: list[bytes], fps: float, boxes: bool = False) -> VlmCall:
+        """frames: JPEGs in time order, oldest first, taken at `fps` frames per second.
+
+        boxes: the frames have detector boxes (feature 08): prompt v2, action-only answer,
+        object "unknown" (the caller sets it from the detector).
+        """
+        messages = _messages(frames, boxes)
         start = time.perf_counter()
         try:
-            result = self._chain(fps).invoke(messages)
+            result = self._chain(fps, boxes).invoke(messages)
         except Exception as err:  # connection error, timeout, vLLM error: never crash
             latency_ms = (time.perf_counter() - start) * 1000
             return VlmCall(
@@ -115,7 +135,7 @@ class VideoVLM:
         confidence, label_probs = action_probs(raw_text, logprobs.get("content") or [])
         return VlmCall(
             action=parsed.action if parsed is not None else "unknown",
-            object=parsed.object if parsed is not None else "unknown",
+            object=getattr(parsed, "object", "unknown"),
             confidence=confidence,
             parse_ok=parsed is not None,
             latency_ms=round(latency_ms, 2),
@@ -128,7 +148,11 @@ class VideoVLM:
 
     def describe(self) -> dict:
         """vLLM version and model info, for the log. An error text if vLLM is down."""
-        info: dict = {"model": self.model, "prompt_version": PROMPT_VERSION}
+        info: dict = {
+            "model": self.model,
+            "prompt_version": PROMPT_VERSION,
+            "prompt_version_boxes": PROMPT_VERSION_BOXES,
+        }
         try:
             root = self.base_url.removesuffix("/v1")
             info["vllm_version"] = _get_json(f"{root}/version").get("version")
@@ -140,13 +164,14 @@ class VideoVLM:
         return info
 
 
-def _messages(frames: list[bytes]) -> list[BaseMessage]:
+def _messages(frames: list[bytes], boxes: bool) -> list[BaseMessage]:
     # Fixed text first, then the video, then the question (cache-friendly order).
+    system, user = (SYSTEM_PROMPT_BOXES, USER_TEXT_BOXES) if boxes else (SYSTEM_PROMPT, USER_TEXT)
     content: list[dict] = [
         {"type": "video_url", "video_url": {"url": video_data_url(frames)}},
-        {"type": "text", "text": USER_TEXT},
+        {"type": "text", "text": user},
     ]
-    return [SystemMessage(SYSTEM_PROMPT), HumanMessage(content=content)]
+    return [SystemMessage(system), HumanMessage(content=content)]
 
 
 def video_data_url(frames: list[bytes]) -> str:
