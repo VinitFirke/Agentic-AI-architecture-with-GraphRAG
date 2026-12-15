@@ -1,0 +1,154 @@
+{
+  "repo_url": "https://github.com/VinitFirke/Agentic-AI-architecture-with-GraphRAG",
+  "default_branch": "main",
+  "generated_at": "2026-12-15T15:55:01Z",
+  "branches": [
+    {
+      "name": "main",
+      "slug": "main",
+      "sha": "97f6f76bdab0e258994fa2ba6aa8aaba7b8780c5",
+      "status": "active",
+      "uml_parts": [
+        "station"
+      ],
+      "uml": "ok",
+      "architecture": "ok",
+      "built_at": "2026-12-15T15:55:01Z"
+    },
+    {
+      "name": "adding_camera_feature",
+      "slug": "adding_camera_feature",
+      "sha": "962f18d68f05285001e32029912047b2263e8f11",
+      "status": "active",
+      "uml_parts": [
+        "station"
+      ],
+      "uml": "ok",
+      "architecture": "placeholder",
+      "built_at": "2026-12-15T15:55:01Z"
+    },
+    {
+      "name": "adding_hand_landmarks_feature",
+      "slug": "adding_hand_landmarks_feature",
+      "sha": "3513f20553418a4b2aeee8aaafc5c52021b2563a",
+      "status": "active",
+      "uml_parts": [
+        "station"
+      ],
+      "uml": "ok",
+      "architecture": "ok",
+      "built_at": "2026-12-15T15:55:01Z"
+    },
+    {
+      "name": "archify",
+      "slug": "archify",
+      "sha": "4c281150bca203960c31d40860444bd140d19063",
+      "status": "active",
+      "uml": "placeholder",
+      "architecture": "placeholder",
+      "built_at": "2026-12-15T15:55:01Z"
+    },
+    {
+      "name": "features",
+      "slug": "features",
+      "sha": "962f18d68f05285001e32029912047b2263e8f11",
+      "status": "active",
+      "uml_parts": [
+        "station"
+      ],
+      "uml": "ok",
+      "architecture": "placeholder",
+      "built_at": "2026-12-15T15:55:01Z"
+    },
+    {
+      "name": "vlm_action_recognition",
+      "slug": "vlm_action_recognition",
+      "sha": "df6151de534183f5c2c25067c1163be638e1f218",
+      "status": "active",
+      "uml_parts": [
+        "server",
+        "station",
+        "vlm"
+      ],
+      "uml": "ok",
+      "architecture": "ok",
+      "built_at": "2026-12-15T15:55:01Z"
+    },
+    {
+      "name": "vlm_eval_report",
+      "slug": "vlm_eval_report",
+      "sha": "05f4c1e1b54fbaf35b1685c3439caac4abdaceb1",
+      "status": "active",
+      "uml_parts": [
+        "evaluation",
+        "server",
+        "station",
+        "vlm"
+      ],
+      "uml": "error",
+      "architecture": "ok",
+      "built_at": "2026-12-15T15:55:01Z"
+    },
+    {
+      "name": "vlm_raw_action",
+      "slug": "vlm_raw_action",
+      "sha": "46d72453387870d0cc5181a94d44faff05436d62",
+      "status": "active",
+      "uml_parts": [
+        "server",
+        "station",
+        "vlm"
+      ],
+      "uml": "error",
+      "architecture": "ok",
+      "built_at": "2026-12-15T15:55:01Z"
+    },
+    {
+      "name": "vlm_rotation_demos",
+      "slug": "vlm_rotation_demos",
+      "sha": "ef92615d484f3aa14ea60b1ac74c0c7f068195b7",
+      "status": "active",
+      "uml_parts": [
+        "demos",
+        "evaluation",
+        "perception",
+        "server",
+        "station",
+        "vlm"
+      ],
+      "uml": "ok",
+      "architecture": "ok",
+      "built_at": "2026-12-15T15:55:01Z"
+    },
+    {
+      "name": "vlm_video_action",
+      "slug": "vlm_video_action",
+      "sha": "6d88cb5e5579ed676f9993488af8264609c72c13",
+      "status": "active",
+      "uml_parts": [
+        "server",
+        "station",
+        "vlm"
+      ],
+      "uml": "ok",
+      "architecture": "ok",
+      "built_at": "2026-12-15T15:55:01Z"
+    },
+    {
+      "name": "vlm_yoloe_detector",
+      "slug": "vlm_yoloe_detector",
+      "sha": "b12d2406fa8379808106c183219c89e3a9f980d1",
+      "status": "active",
+      "uml_parts": [
+        "evaluation",
+        "perception",
+        "server",
+        "station",
+        "vlm"
+      ],
+      "uml": "ok",
+      "architecture": "ok",
+      "built_at": "2026-12-15T15:55:01Z"
+    }
+  ]
+}
