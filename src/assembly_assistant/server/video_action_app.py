@@ -1,10 +1,14 @@
-"""Video action server (features 06-08): Qwen3.5-9B on vLLM sees the newest seconds as one video.
+"""Video action server (features 06-09): Qwen3.5-9B on vLLM sees the newest seconds as one video.
 
 Feature 07: finished actions are sampled (stratified reservoir); when the laptop disconnects,
 an evaluation report with frames and frame ablation is written to logs/eval_<time>/.
 Feature 08: YOLOE finds hands and objects in the sampled frames first (laptop key d: on/off);
-the VLM gets the frames with the boxes drawn and names only the action, the object comes from
-the detector. A GPU message (memory, KV cache, utilization) goes to the laptop every second.
+the object comes from the detector and the laptop shows the boxes. With BOXES_FOR_VLM the boxes
+are also drawn on the frames of the VLM, which then names only the action. A GPU message
+(memory, KV cache, utilization) goes to the laptop every second.
+Feature 09: the laptop keys 1-5 record labelled demonstrations (data/demos/); some of them go
+into the prompt before the live video (key e: on/off). A zoom change on the laptop clears the
+frames and the votes.
 
 Run with:  python -m assembly_assistant.server.video_action_app
 First start vLLM (scripts/serve_vllm.sh) in its own terminal.
@@ -29,6 +33,7 @@ import numpy as np
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
+from assembly_assistant.demos.store import DemoRecorder, DemoStore, duration_s
 from assembly_assistant.evaluation.report import Sample, build_report
 from assembly_assistant.evaluation.reservoir import Offer, StratifiedReservoir
 from assembly_assistant.perception.detector import (
@@ -45,7 +50,7 @@ from assembly_assistant.server.latency_log import LatencyLog
 from assembly_assistant.server.motion import MotionDetector
 from assembly_assistant.server.sampler import Frame, frame_count, sample_uniform
 from assembly_assistant.server.smoother import LabelSmoother, Segment
-from assembly_assistant.server.vlm import VideoVLM, VlmCall
+from assembly_assistant.server.vlm import ACTION_LABELS, Demo, VideoVLM, VlmCall
 from assembly_assistant.wire import unpack_frame
 
 LOG_PREFIX = "video_actions"
@@ -53,12 +58,26 @@ LOG_PREFIX = "video_actions"
 
 @dataclass
 class Sampling:
-    """fps and window of the VLM input, detector on/off. Keys f, w, d on the laptop; kept on
-    reconnect."""
+    """fps and window of the VLM input, detector and demonstrations on/off. Keys f, w, d, e on
+    the laptop; kept on reconnect."""
 
     sample_fps: int
     window_s: int
     detector: bool
+    demos: bool
+
+
+@dataclass
+class CallInput:
+    """What the VLM gets in one call, and what the detector found."""
+
+    frames: list[Frame]  # with boxes drawn if `boxes`
+    boxes: bool  # needs BOXES_FOR_VLM and a box in at least one frame; else the plain prompt
+    demos: list[Demo]
+    demo_names: list[str]
+    detections: list[list[Detection]] | None  # per frame; None = detector off
+    detect_ms: float | None  # YOLOE batch
+    detector_ms: float | None  # decode + YOLOE, and draw + encode if BOXES_FOR_VLM
 
 
 @dataclass
@@ -66,12 +85,11 @@ class RecentCall:
     """A call that can still become the deciding call or a majority call of an action."""
 
     call_id: int
-    frames: list[Frame]
+    given: CallInput
     fps: int
     window_s: int
     call: VlmCall
     voted: bool
-    detector: bool  # feature 08: frames have boxes, object from the detector
 
 
 class Session:
@@ -85,6 +103,7 @@ class Session:
         gpu: GpuMonitor,
         log: LatencyLog,
         sampling: Sampling,
+        demos: DemoStore,
         run_info: dict,
     ) -> None:
         self.ws = ws
@@ -93,6 +112,9 @@ class Session:
         self.gpu = gpu
         self.log = log
         self.sampling = sampling
+        self.demos = demos
+        self.recorder = DemoRecorder()
+        self.zoom: tuple[float, ...] | None = None  # of the last frame
         self.run_info = run_info  # model, versions, git: for the report
         self.motion = MotionDetector(
             width=config.MOTION_WIDTH,
@@ -107,6 +129,10 @@ class Session:
             calls=config.SMOOTH_CALLS,
             majority=config.SMOOTH_MAJORITY,
             min_confidence=config.MIN_ACTION_CONFIDENCE,
+            rule=config.DECISION_RULE,
+            mean_threshold=config.MEAN_THRESHOLD,
+            mean_min_calls=config.MEAN_MIN_CALLS,
+            keep_ms=config.VOTES_KEEP_MS,
         )
         # Feature 07: sampling for the report
         self.reservoir: StratifiedReservoir[Sample] = StratifiedReservoir(
@@ -125,7 +151,6 @@ class Session:
         self.motion_on = asyncio.Event()
         self.new_frame = asyncio.Event()
         self.send_lock = asyncio.Lock()
-        self.motion_epoch = 0  # +1 at each motion on/off: a call from an older epoch is stale
         self.last_called_id = -1  # newest frame_id of the last call
         self.last_ts_ms = -1.0
         self.frames_in = 0
@@ -166,6 +191,9 @@ class Session:
                 "detector_model": self.detector.model_name,
                 "model": self.vlm.model,
                 "report_dir": project_path(self.report_dir),
+                "demos": self.sampling.demos,
+                "demos_used": len(self.demos.pick()),
+                "demo_counts": self.demos.counts(),
             }
         )
 
@@ -185,13 +213,20 @@ class Session:
             if isinstance(message, str):
                 await self.handle_text(message)
                 continue
-            frame_id, ts_ms, jpeg = unpack_frame(message)
+            frame_id, ts_ms, zoom, jpeg = unpack_frame(message)
             if ts_ms <= self.last_ts_ms:
                 continue
+            if zoom != self.zoom:
+                await self.on_zoom(zoom, frame_id)
             self.last_ts_ms = ts_ms
             self.last_frame_id = frame_id
             self.frames_in += 1
-            self.buffer.append(Frame(frame_id, ts_ms, jpeg))
+            frame = Frame(frame_id, ts_ms, jpeg)
+            self.buffer.append(frame)
+            if self.recorder.label is not None:
+                self.recorder.add(frame)
+                if duration_s(self.recorder.frames) >= config.DEMO_MAX_S:
+                    await self.stop_recording()
             while self.buffer and self.buffer[0].ts_ms < ts_ms - config.BUFFER_MS:
                 self.buffer.popleft()
             self.new_frame.set()
@@ -207,29 +242,86 @@ class Session:
             elif change is False:
                 await self.on_motion_stop(frame_id)
 
+    async def on_zoom(self, zoom: tuple[float, ...], frame_id: int) -> None:
+        """Feature 09: the picture jumps, so old frames and votes must not mix with new ones."""
+        first, self.zoom = self.zoom is None, zoom
+        if first:
+            return
+        self.log.write("zoom", frame_id=frame_id, zoom=zoom)
+        self.buffer.clear()
+        self.motion.reset()
+        self.motion_on.clear()
+        segment = self.smoother.reset(time.time(), frame_id)
+        offer = self.finish_segment(segment)
+        if self.recorder.label is not None:
+            label, frames = self.recorder.stop()
+            await self.send_demo("discarded", label, duration_s(frames), "the zoom changed")
+        await self.send_display(segment)
+        await self.send_sample(segment, offer)
+
     async def on_motion_start(self, frame_id: int) -> None:
-        self.motion_epoch += 1
         self.log.write("motion_on", frame_id=frame_id, changed=round(self.motion.changed, 4))
         self.motion_on.set()
         # Starts "time to decision"; nothing is shown at motion on, so nothing ends here.
-        self.smoother.reset(time.time(), frame_id)
+        self.smoother.motion_started(time.time(), frame_id)
         await self.send_display(None)
 
     async def on_motion_stop(self, frame_id: int) -> None:
-        self.motion_epoch += 1
         self.motion_on.clear()
         self.log.write("motion_off", frame_id=frame_id)
-        segment = self.smoother.reset(time.time(), frame_id)
+        segment = self.smoother.motion_stopped(time.time(), frame_id)
         offer = self.finish_segment(segment)
         await self.send_display(segment)
         await self.send_sample(segment, offer)
 
+    async def send_demo(self, event: str, label: str, seconds: float, reason: str = "") -> None:
+        self.log.write(
+            "demo", event=event, label=label, duration_s=round(seconds, 2), reason=reason
+        )
+        print(f"Demonstration {label}: {event} ({seconds:.1f} s) {reason}".rstrip())
+        await self.send(
+            {
+                "type": "demo",
+                "event": event,
+                "label": label,
+                "duration_s": round(seconds, 2),
+                "reason": reason,
+            }
+        )
+
+    async def toggle_recording(self, label: str) -> None:
+        """Keys 1-5: the first press starts, the next press (of any of them) stops."""
+        if self.recorder.label is not None:
+            await self.stop_recording()
+        elif label in ACTION_LABELS:
+            self.recorder.start(label)
+            await self.send_demo("recording", label, 0.0)
+
+    async def stop_recording(self) -> None:
+        label, frames = self.recorder.stop()
+        seconds = duration_s(frames)
+        if seconds < config.DEMO_MIN_S:
+            await self.send_demo(
+                "discarded", label, seconds, f"shorter than {config.DEMO_MIN_S:.0f} s"
+            )
+            return
+        try:
+            await asyncio.to_thread(self.demos.save, label, frames, self.zoom or ())
+        except OSError as err:
+            await self.send_demo("discarded", label, seconds, f"cannot write: {err}")
+            return
+        await self.send_demo("saved", label, seconds)
+        await self.send_state()  # new number of recordings
+
     async def handle_text(self, message: str) -> None:
-        """{"type": "set", "sample_fps": 8}, {"type": "set", "window_s": 2} or
-        {"type": "set", "detector": false}."""
+        """{"type": "set", "sample_fps": 8}, or "window_s", "detector", "demos";
+        {"type": "demo", "label": "rotate"}: start / stop a recording."""
         try:
             data = json.loads(message)
         except json.JSONDecodeError:
+            return
+        if data.get("type") == "demo":
+            await self.toggle_recording(str(data.get("label")))
             return
         if data.get("type") != "set":
             return
@@ -239,6 +331,8 @@ class Session:
             self.sampling.window_s = data["window_s"]
         elif isinstance(data.get("detector"), bool):
             self.sampling.detector = data["detector"]
+        elif isinstance(data.get("demos"), bool):
+            self.sampling.demos = data["demos"]
         else:
             return
         self.log.write(
@@ -246,10 +340,12 @@ class Session:
             sample_fps=self.sampling.sample_fps,
             window_s=self.sampling.window_s,
             detector=self.sampling.detector,
+            demos=self.sampling.demos,
         )
         print(
             f"Sampling: {self.sampling.sample_fps} fps x {self.sampling.window_s} s, "
-            f"detector {'on' if self.sampling.detector else 'off'}"
+            f"detector {'on' if self.sampling.detector else 'off'}, "
+            f"demonstrations {'on' if self.sampling.demos else 'off'}"
         )
         await self.send_state()
 
@@ -280,13 +376,15 @@ class Session:
     def detect_and_draw(
         self, frames: list[Frame]
     ) -> tuple[list[Frame], list[list[Detection]], float, float]:
-        """YOLOE on the frames of a call; the frames with boxes drawn, as the VLM gets them.
+        """YOLOE on some frames. With BOXES_FOR_VLM the boxes are drawn on the frames.
 
-        Returns (boxed frames, detections per frame, YOLOE batch ms, whole step ms).
+        Returns (frames for the VLM, detections per frame, YOLOE batch ms, whole step ms).
         """
         start = time.perf_counter()
         images = [decode(frame.jpeg) for frame in frames]
         detections, detect_ms = self.detector.detect(images)
+        if not config.BOXES_FOR_VLM:
+            return frames, detections, detect_ms, (time.perf_counter() - start) * 1000
         boxed = [
             Frame(
                 frame.frame_id,
@@ -297,23 +395,48 @@ class Session:
         ]
         return boxed, detections, detect_ms, (time.perf_counter() - start) * 1000
 
+    def prepare_call(
+        self, frames: list[Frame], fps: int, window_s: int, detector_on: bool, demos_on: bool
+    ) -> CallInput:
+        """Detector, and the frames and demonstrations as the VLM gets them."""
+        detections, detect_ms, detector_ms, boxes = None, None, None, False
+        if detector_on:
+            boxed, detections, detect_ms, detector_ms = self.detect_and_draw(frames)
+            boxes = config.BOXES_FOR_VLM and any(detections)
+            if boxes:  # else the plain prompt: it does not speak of boxes
+                frames = boxed
+        demos: list[Demo] = []
+        names: list[str] = []
+        if demos_on:
+            draw = (lambda items: self.detect_and_draw(items)[0]) if boxes else None
+            try:
+                demos, names = self.demos.prompt_demos(fps, window_s, draw)
+            except (OSError, ValueError, KeyError) as err:  # e.g. a frame file was deleted
+                print(f"Demonstrations not used: {type(err).__name__}: {err}", file=sys.stderr)
+        return CallInput(frames, boxes, demos, names, detections, detect_ms, detector_ms)
+
     async def run_call(self, frames: list[Frame], fps: int, window_s: int) -> None:
-        epoch = self.motion_epoch
+        epoch, zoom = self.smoother.epoch, self.zoom
         call_id = self.log.calls + 1
         detector_on = self.sampling.detector
-        detections: list[list[Detection]] | None = None
-        detect_ms = detector_ms = None
-        if detector_on:
-            frames, detections, detect_ms, detector_ms = await asyncio.to_thread(
-                self.detect_and_draw, frames
-            )
-        call = await asyncio.to_thread(
-            self.vlm.classify_clip, [frame.jpeg for frame in frames], fps, detector_on
+        given = await asyncio.to_thread(
+            self.prepare_call, frames, fps, window_s, detector_on, self.sampling.demos
         )
+        frames, detections, detect_ms = given.frames, given.detections, given.detect_ms
+        call = await asyncio.to_thread(
+            self.vlm.classify_clip,
+            [frame.jpeg for frame in frames],
+            fps,
+            given.boxes,
+            given.demos,
+        )
+        object_source = "vlm"
         if detections is not None and call.action != "error":
-            call.object = touched_object(detections, config.DETECTOR_TOUCH_MARGIN)
-        # A call that ends after motion stopped (or stopped and started again) does not count.
-        stale = epoch != self.motion_epoch or not self.motion_on.is_set()
+            touched = touched_object(detections, config.DETECTOR_TOUCH_MARGIN)
+            if touched != "unknown" or given.boxes:  # the boxes prompt does not ask the object
+                call.object, object_source = touched, "detector"
+        # The votes were cleared (long pause, zoom) after the call started: it does not count.
+        stale = epoch != self.smoother.epoch
         voted, segment, offer = False, None, None
         if not stale:
             voted, segment = self.smoother.add(
@@ -323,11 +446,10 @@ class Session:
                 time.time(),
                 call_id=call_id,
                 frame_id=self.last_frame_id,
+                probs=call.label_probs,
             )
             if voted:  # same calls as the smoother's last SMOOTH_CALLS votes
-                self.recent_calls.append(
-                    RecentCall(call_id, frames, fps, window_s, call, voted, detector_on)
-                )
+                self.recent_calls.append(RecentCall(call_id, given, fps, window_s, call, voted))
             offer = self.finish_segment(segment)  # the action that ended, before a new one opens
             opened = self.smoother.open_segment
             if opened is not None and opened.deciding_call_id == call_id:
@@ -344,6 +466,8 @@ class Session:
                 "window_s": window_s,
                 "t": time.time(),  # answer time: for the latency of each sampled action
                 "detector": detector_on,
+                "found": any(detections or []),
+                "demos": len(given.demos),
                 "detect_ms": detect_ms,
             }
         )
@@ -362,8 +486,12 @@ class Session:
             shown=display.action,
             detector=detector_on,
             detect_ms=round(detect_ms, 2) if detect_ms is not None else None,
-            detector_step_ms=round(detector_ms, 2) if detector_ms is not None else None,
-            object_source="detector" if detector_on else "vlm",
+            detector_step_ms=(
+                round(given.detector_ms, 2) if given.detector_ms is not None else None
+            ),
+            boxes=given.boxes,  # False: plain prompt
+            object_source=object_source,
+            demos=given.demo_names,
             detections=(
                 [[det.as_dict() for det in dets] for dets in detections]
                 if detections is not None
@@ -386,8 +514,9 @@ class Session:
                 "voted": voted,
                 "detector": detector_on,
                 "detect_ms": round(detect_ms, 1) if detect_ms is not None else None,
-                # boxes of the newest frame, for the laptop window (frame size = client size)
-                "boxes": [det.as_dict() for det in detections[-1]] if detections else None,
+                "demos": len(given.demos),
+                # for the laptop window (frame size = client size); not after a zoom change
+                "boxes": newest_boxes(detections) if zoom == self.zoom else None,
             }
         )
         if not stale:
@@ -410,10 +539,12 @@ class Session:
         ]
         return Sample(
             segment=segment,
-            frames=deciding.frames,
+            frames=deciding.given.frames,
             fps=deciding.fps,
             window_s=deciding.window_s,
-            detector=deciding.detector,
+            detector=deciding.given.detections is not None,
+            boxes=deciding.given.boxes,
+            demos=deciding.given.demos,
             deciding={"call_id": deciding.call_id, **deciding.call.as_dict()},
             majority=majority,
         )
@@ -490,6 +621,14 @@ class Session:
         )
 
 
+def newest_boxes(detections: list[list[Detection]] | None) -> list[dict] | None:
+    """The boxes of the newest frame that has any."""
+    for items in reversed(detections or []):
+        if items:
+            return [det.as_dict() for det in items]
+    return None
+
+
 def project_path(path: Path) -> str:
     """Path relative to the repository root, if it is inside it."""
     try:
@@ -542,6 +681,9 @@ def make_detector() -> ObjectDetector | None:
             hand_prompt=config.DETECTOR_HAND,
             object_prompts=config.DETECTOR_OBJECTS,
             conf=config.DETECTOR_CONF,
+            hand_conf=config.DETECTOR_HAND_CONF,
+            max_hands=config.DETECTOR_MAX_HANDS,
+            same_iou=config.DETECTOR_SAME_IOU,
             imgsz=config.DETECTOR_IMGSZ,
             device=config.DETECTOR_DEVICE,
         )
@@ -581,10 +723,33 @@ def warm_up(vlm: VideoVLM, detector: ObjectDetector, log: LatencyLog) -> bool:
     return True
 
 
+def demos_possible(vlm: VideoVLM, log: LatencyLog) -> bool:
+    """Feature 09: does vLLM take the demonstrations and the live video in one request?"""
+    blank = np.full((480, 640, 3), 128, np.uint8)
+    jpeg = cv2.imencode(".jpg", blank)[1].tobytes()
+    wanted = sum(config.DEMOS_PER_LABEL.values())
+    demos = [Demo("none", [jpeg, jpeg])] * wanted
+    call = vlm.classify_clip([jpeg, jpeg], config.SAMPLE_FPS, demos=demos)
+    log.write("warmup", boxes=False, demos=wanted, **call.as_dict())
+    if call.action != "error":
+        return True
+    print(
+        f"Demonstrations are OFF, vLLM refused {wanted + 1} videos: {call.error}", file=sys.stderr
+    )
+    print("Restart vLLM with scripts/serve_vllm.sh (VLLM_MAX_VIDEOS).", file=sys.stderr)
+    return False
+
+
 async def serve_forever(
-    vlm: VideoVLM, detector: ObjectDetector, gpu: GpuMonitor, log: LatencyLog, run_info: dict
+    vlm: VideoVLM,
+    detector: ObjectDetector,
+    gpu: GpuMonitor,
+    log: LatencyLog,
+    demos: DemoStore,
+    demos_on: bool,
+    run_info: dict,
 ) -> None:
-    sampling = Sampling(config.SAMPLE_FPS, config.WINDOW_S, config.DETECTOR_ENABLED)
+    sampling = Sampling(config.SAMPLE_FPS, config.WINDOW_S, config.DETECTOR_ENABLED, demos_on)
     busy = False
 
     async def handler(ws: ServerConnection) -> None:
@@ -593,7 +758,7 @@ async def serve_forever(
             await ws.close(1013, "another laptop is connected")
             return
         busy = True
-        session = Session(ws, vlm, detector, gpu, log, sampling, run_info)
+        session = Session(ws, vlm, detector, gpu, log, sampling, demos, run_info)
         print(f"Laptop connected: {ws.remote_address}")
         log.write("connect", remote=str(ws.remote_address))
         try:
@@ -637,7 +802,11 @@ def main() -> None:
     try:
         if not warm_up(vlm, detector, log):
             sys.exit(1)
-        asyncio.run(serve_forever(vlm, detector, gpu, log, run_info))
+        demos = DemoStore(config.DEMOS_DIR, config.DEMOS_PER_LABEL)
+        demos_on = config.DEMOS_ENABLED and demos_possible(vlm, log)
+        counts = ", ".join(f"{label} {count}" for label, count in demos.counts().items())
+        print(f"Recorded demonstrations: {counts}; {len(demos.pick())} go into the prompt")
+        asyncio.run(serve_forever(vlm, detector, gpu, log, demos, demos_on, run_info))
     except KeyboardInterrupt:
         pass
     finally:

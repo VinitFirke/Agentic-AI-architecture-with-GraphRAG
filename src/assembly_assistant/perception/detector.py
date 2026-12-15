@@ -1,8 +1,10 @@
-"""Hand and object detector (feature 08): YOLOE, open-vocabulary YOLO from Ultralytics.
+"""Hand and object detector (features 08, 09): YOLOE, open-vocabulary YOLO from Ultralytics.
 
 The only module that imports Ultralytics (inside ObjectDetector, so the helpers work without
 it). Runs on the sampled frames of a call, as one batch. The boxes are drawn on the frames
 that the VLM gets, and the object of the action is the object that a hand touches most.
+Feature 09: hands have their own, lower threshold, and boxes of two prompts on the same object
+(e.g. "blue toy block" and "blue toy cube") are reduced to the best one.
 """
 
 from __future__ import annotations
@@ -36,10 +38,14 @@ class ObjectDetector:
         hand_prompt: str,
         object_prompts: dict[str, str],
         conf: float,
+        hand_conf: float,
+        max_hands: int,
+        same_iou: float,
         imgsz: int,
         device: str,
     ) -> None:
-        """object_prompts: text prompt -> object label, e.g. {"rectangular block": ...}."""
+        """object_prompts: text prompt -> object label, e.g. {"yellow peg": "cylinder"}; more
+        than one prompt can have the same label."""
         from ultralytics import YOLOE  # heavy import (torch): only where the detector runs
 
         self.model_name = model_path.name
@@ -52,6 +58,9 @@ class ObjectDetector:
         self._model.set_classes(prompts, text_pe)
         self._labels = [HAND, *object_prompts.values()]  # class index -> label
         self._conf = conf
+        self._hand_conf = hand_conf
+        self._max_hands = max_hands
+        self._same_iou = same_iou
         self._imgsz = imgsz
         self._device = device
 
@@ -59,7 +68,11 @@ class ObjectDetector:
         """BGR images -> detections per image, and the time of the batch in ms."""
         start = time.perf_counter()
         results = self._model.predict(
-            images, conf=self._conf, imgsz=self._imgsz, device=self._device, verbose=False
+            images,
+            conf=min(self._conf, self._hand_conf),
+            imgsz=self._imgsz,
+            device=self._device,
+            verbose=False,
         )
         detections = []
         for result in results:
@@ -70,8 +83,21 @@ class ObjectDetector:
             ):
                 x1, y1, x2, y2 = (round(v) for v in xyxy)
                 items.append(Detection(self._labels[int(cls)], float(conf), (x1, y1, x2, y2)))
-            detections.append(items)
+            detections.append(self._select(items))
         return detections, (time.perf_counter() - start) * 1000
+
+    def _select(self, items: list[Detection]) -> list[Detection]:
+        """Threshold per class, the best max_hands hands, one box per object."""
+        items = sorted(items, key=lambda det: det.confidence, reverse=True)
+        hands, objects = [], []
+        for det in items:
+            kept = hands if det.label == HAND else objects
+            if det.confidence < (self._hand_conf if det.label == HAND else self._conf):
+                continue
+            if any(iou(det.box, other.box) > self._same_iou for other in kept):
+                continue  # the same thing again, with a lower confidence
+            kept.append(det)
+        return hands[: self._max_hands] + objects
 
     def warm_up(self) -> float:
         """One batch on a gray frame (loads the CUDA kernels). Returns the time in ms."""
@@ -141,3 +167,10 @@ def overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> int:
     width = min(a[2], b[2]) - max(a[0], b[0])
     height = min(a[3], b[3]) - max(a[1], b[1])
     return max(width, 0) * max(height, 0)
+
+
+def iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
+    """Intersection over union of two boxes."""
+    shared = overlap(a, b)
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - shared
+    return shared / union if union > 0 else 0.0

@@ -3,8 +3,9 @@ LangChain. The prompt text is in server/prompts.py.
 
 One call = one video: the sampled JPEGs as a vLLM JPEG sequence (data:video/jpeg;base64,f1,f2,...)
 with the sampling fps in media_io_kwargs, so Qwen knows the time of each frame.
-Feature 08: with boxes=True the frames have detector boxes; prompt v2, and the answer has only
-the action (the caller sets the object from the detector).
+Feature 08: with boxes=True the frames have detector boxes; another prompt, and the answer has
+only the action (the caller sets the object from the detector).
+Feature 09: demonstrations (recorded example videos with their label) go before the live video.
 """
 
 from __future__ import annotations
@@ -14,8 +15,9 @@ import json
 import math
 import time
 import urllib.request
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from langchain_core.runnables import Runnable
@@ -23,17 +25,25 @@ from langchain_openai import ChatOpenAI
 from pydantic import BaseModel
 
 from assembly_assistant.server.prompts import (
-    PROMPT_VERSION,
-    PROMPT_VERSION_BOXES,
-    SYSTEM_PROMPT,
-    SYSTEM_PROMPT_BOXES,
-    USER_TEXT,
-    USER_TEXT_BOXES,
+    DEMO_TEXT,
+    DEMOS_INTRO,
+    DEMOS_VERSION,
+    LIVE_INTRO,
+    PROMPT,
+    PROMPT_BOXES,
+    Prompt,
 )
 
 Action = Literal["pick_up", "place", "push", "rotate", "none"]
 ACTION_LABELS: tuple[str, ...] = ("pick_up", "place", "push", "rotate", "none")
 ObjectKind = Literal["cube", "cylinder", "rectangular_block", "unknown"]
+
+
+class Demo(NamedTuple):
+    """One demonstration in the prompt (feature 09)."""
+
+    label: str  # an Action label
+    frames: list[bytes]  # JPEGs, oldest first, at the same fps as the live video
 
 
 class VideoResult(BaseModel):
@@ -75,8 +85,12 @@ class VideoVLM:
         timeout_s: float,
         max_tokens: int,
         top_logprobs: int,
+        prompt: Prompt = PROMPT,
+        prompt_boxes: Prompt = PROMPT_BOXES,
     ) -> None:
         self.model = model
+        self.prompt = prompt
+        self.prompt_boxes = prompt_boxes
         self.base_url = base_url.rstrip("/")
         self._llm_kwargs = {
             "model": model,
@@ -105,13 +119,17 @@ class VideoVLM:
             )
         return self._chains[(fps, boxes)]
 
-    def classify_clip(self, frames: list[bytes], fps: float, boxes: bool = False) -> VlmCall:
+    def classify_clip(
+        self, frames: list[bytes], fps: float, boxes: bool = False, demos: Sequence[Demo] = ()
+    ) -> VlmCall:
         """frames: JPEGs in time order, oldest first, taken at `fps` frames per second.
 
-        boxes: the frames have detector boxes (feature 08): prompt v2, action-only answer,
+        boxes: the frames have detector boxes (feature 08): boxes prompt, action-only answer,
         object "unknown" (the caller sets it from the detector).
+        demos: example videos before the live one (feature 09). vLLM must allow
+        len(demos) + 1 videos per request (scripts/serve_vllm.sh).
         """
-        messages = _messages(frames, boxes)
+        messages = _messages(frames, self.prompt_boxes if boxes else self.prompt, demos)
         start = time.perf_counter()
         try:
             result = self._chain(fps, boxes).invoke(messages)
@@ -150,8 +168,9 @@ class VideoVLM:
         """vLLM version and model info, for the log. An error text if vLLM is down."""
         info: dict = {
             "model": self.model,
-            "prompt_version": PROMPT_VERSION,
-            "prompt_version_boxes": PROMPT_VERSION_BOXES,
+            "prompt_version": self.prompt.version,
+            "prompt_version_boxes": self.prompt_boxes.version,
+            "demos_version": DEMOS_VERSION,
         }
         try:
             root = self.base_url.removesuffix("/v1")
@@ -164,14 +183,26 @@ class VideoVLM:
         return info
 
 
-def _messages(frames: list[bytes], boxes: bool) -> list[BaseMessage]:
-    # Fixed text first, then the video, then the question (cache-friendly order).
-    system, user = (SYSTEM_PROMPT_BOXES, USER_TEXT_BOXES) if boxes else (SYSTEM_PROMPT, USER_TEXT)
-    content: list[dict] = [
-        {"type": "video_url", "video_url": {"url": video_data_url(frames)}},
-        {"type": "text", "text": user},
-    ]
-    return [SystemMessage(system), HumanMessage(content=content)]
+def _messages(frames: list[bytes], prompt: Prompt, demos: Sequence[Demo]) -> list[BaseMessage]:
+    # Fixed text and demonstrations first, then the live video, then the question: vLLM reuses
+    # the KV cache of the part that is the same in every call.
+    content: list[dict] = []
+    if demos:
+        content.append(_text(DEMOS_INTRO))
+        for number, demo in enumerate(demos, start=1):
+            content += [_text(DEMO_TEXT.format(number=number, label=demo.label))]
+            content += [_video(demo.frames)]
+        content.append(_text(LIVE_INTRO))
+    content += [_video(frames), _text(prompt.user)]
+    return [SystemMessage(prompt.system), HumanMessage(content=content)]
+
+
+def _text(text: str) -> dict:
+    return {"type": "text", "text": text}
+
+
+def _video(frames: list[bytes]) -> dict:
+    return {"type": "video_url", "video_url": {"url": video_data_url(frames)}}
 
 
 def video_data_url(frames: list[bytes]) -> str:

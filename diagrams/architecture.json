@@ -3,7 +3,7 @@
   "diagram_type": "architecture",
   "meta": {
     "title": "Assembly Assistant: hand tracking and video action recognition",
-    "subtitle": "Features 01-02: local station app (camera, MediaPipe, FPS). Feature 06: laptop video client + kiserver video action server (pixel motion check, uniform fps sampling, one video per call to Qwen3.5-9B on vLLM, majority-of-3 label, history, JSONL log). Feature 07: confidence threshold, stratified reservoir sampling of finished actions, evaluation report with frame ablation. Feature 08: YOLOE detector before the VLM (boxes drawn on the frames, object from the detector, d key on/off), GPU panel (NVML + vLLM KV cache), 6 fps x 3 s, ablation drops frame pairs, p50/p99 per sample",
+    "subtitle": "Features 01-02: local station app (camera, MediaPipe, FPS). Feature 06: laptop video client + kiserver video action server (pixel motion check, uniform fps sampling, one video per call to Qwen3.5-9B on vLLM, majority-of-3 label, history, JSONL log). Feature 07: confidence threshold, stratified reservoir sampling of finished actions, evaluation report with frame ablation. Feature 08: YOLOE detector before the VLM (boxes drawn on the frames, object from the detector, d key on/off), GPU panel (NVML + vLLM KV cache), 6 fps x 3 s, ablation drops frame pairs, p50/p99 per sample. Feature 09: recorded demonstrations in the VLM prompt (keys 1-5, e), mean-probability decision rule, plain frames for the VLM, YOLOE words for the real objects, digital zoom",
     "output": "architecture.html",
     "quality_profile": "standard",
     "feedback_links": false
@@ -74,14 +74,14 @@
       "type": "backend",
       "label": "Wire format",
       "sublabel": "wire.py",
-      "explanation": "Shared message format: binary frame = length + JSON header {frame_id, ts_ms} + JPEG (pack_frame / unpack_frame). JSON messages: set (laptop -> server); state, call, display (server -> laptop)."
+      "explanation": "Shared message format: binary frame = length + JSON header {frame_id, ts_ms, zoom} + JPEG (pack_frame / unpack_frame). JSON messages: set, demo (laptop -> server); state, call, display, sample, demo, gpu (server -> laptop)."
     },
     {
       "id": "log",
       "type": "database",
       "label": "Latency log",
       "sublabel": "logs/video_actions_*.jsonl",
-      "explanation": "server/latency_log.py writes one JSON line per event: run_start (vLLM version, prompt version, git, config), warmup, connect, set, motion_on, motion_off, call (fps, window, frame ids, action, object, confidence, label_probs, voted, latency, tokens, stale, shown label), segment, sampled, report, disconnect, run_end."
+      "explanation": "server/latency_log.py writes one JSON line per event: run_start (vLLM version, prompt version, git, config), warmup, connect, set, zoom, demo, motion_on, motion_off, call (demonstrations, fps, window, frame ids, action, object, confidence, label_probs, voted, latency, tokens, stale, shown label), segment, sampled, report, disconnect, run_end."
     },
     {
       "id": "video_client",
@@ -90,7 +90,7 @@
       "sublabel": "station/video_client.py",
       "tag": "laptop",
       "emphasis": true,
-      "explanation": "Laptop entry. Starts the D435 at 640x480, sends every frame as JPEG, draws the stable label (e.g. PUSH - cube 82%) or PAUSE, the history of finished actions (* = in the report sample), a 3 s banner 'SAMPLED for report', and two status lines (fps x window; motion, last call, raw answer, 'below 70%'). Keys: q quit, f fps 2/4/6/8, w window 2/3/4 s (choices from server/config.py). Feature 08: key d switches the detector, the boxes of the newest call are drawn for 1 s, and a GPU panel (memory and KV-cache bars) is on the left."
+      "explanation": "Laptop entry. Starts the D435 at 1280x720, sends a 640x480 crop of every frame (Zoom) as JPEG, draws the stable label (e.g. PUSH - cube 82%) or PAUSE, the history of finished actions (* = in the report sample), a 3 s banner 'SAMPLED for report', and the status lines. Keys: q quit, f fps 2/4/6/8, w window 2/3/4 s (choices from server/config.py). Feature 08: key d switches the detector, the boxes of the newest call are drawn for 1 s, and a GPU panel (memory and KV-cache bars) is on the left. Feature 09: keys 1-5 start and stop the recording of a demonstration, e switches the demonstrations, + / - and a mouse click zoom."
     },
     {
       "id": "video_server",
@@ -99,7 +99,7 @@
       "sublabel": "server/video_action_app.py",
       "tag": "kiserver",
       "emphasis": true,
-      "explanation": "WebSocket server on 127.0.0.1:8766, one laptop at a time. Keeps the last 4 s of frames and runs the motion check on each frame. While motion is on, a VLM worker runs back-to-back calls with the newest window; motion off = PAUSE and no calls. Keeps the deciding call's frames of the shown action, offers each finished action to the reservoir, sends state, call, display and sample messages, and starts the report when the laptop leaves. Feature 08: when the detector is on (laptop key d), the sampled frames go through ObjectDetector first; the VLM gets the boxed frames and names only the action, the object comes from the detector. A gpu task sends GpuMonitor numbers every second."
+      "explanation": "WebSocket server on 127.0.0.1:8766, one laptop at a time. Keeps the last 4 s of frames and runs the motion check on each frame. While motion is on, a VLM worker runs back-to-back calls with the newest window; motion off = PAUSE and no calls. Keeps the deciding call's frames of the shown action, offers each finished action to the reservoir, sends state, call, display and sample messages, and starts the report when the laptop leaves. Feature 08: when the detector is on (laptop key d), the sampled frames go through ObjectDetector first; the object comes from the detector; the VLM gets plain frames (boxed ones only with BOXES_FOR_VLM). A gpu task sends GpuMonitor numbers every second. Feature 09: records demonstrations with DemoRecorder, saves them in the DemoStore and puts some of them before the live video; a zoom change clears the frames and the votes."
     },
     {
       "id": "motion",
@@ -120,7 +120,7 @@
       "type": "backend",
       "label": "LabelSmoother",
       "sublabel": "server/smoother.py",
-      "explanation": "Shown label = the label of 2 or more of the last 3 voting calls (else it stays); action answers below MIN_ACTION_CONFIDENCE (0.70) do not vote, none always votes; none = PAUSE; reset at motion on/off. A finished action becomes a Segment with its deciding call, majority calls, calls and time to decision."
+      "explanation": "Shown label = the label with the highest mean probability over the last 3 calls, from MEAN_THRESHOLD (0.50, provisional) on, else it stays; DECISION_RULE majority = the 2-of-3 rule of features 06-08. none = PAUSE. A pause shorter than 1.5 s keeps the votes. A finished action becomes a Segment with its deciding call, majority calls, calls and time to decision."
     },
     {
       "id": "videovlm",
@@ -128,14 +128,14 @@
       "label": "VideoVLM",
       "sublabel": "server/vlm.py",
       "tag": "LangChain",
-      "explanation": "The only module that imports LangChain. ChatOpenAI with a JSON-schema answer {action, object}; the frames go as one video (data:video/jpeg;base64,...) with the fps in media_io_kwargs. Confidence = probability of the action token; label_probs = probability of all 5 labels from the top-5 logprobs. Errors never crash the server."
+      "explanation": "The only module that imports LangChain. ChatOpenAI with a JSON-schema answer {action, object}; the frames go as one video (data:video/jpeg;base64,...) with the fps in media_io_kwargs; demonstrations go before it as labelled videos. Confidence = probability of the action token; label_probs = probability of all 5 labels from the top-5 logprobs. Errors never crash the server."
     },
     {
       "id": "prompts",
       "type": "backend",
       "label": "Prompts",
       "sublabel": "server/prompts.py",
-      "explanation": "Prompt text only: PROMPT_VERSION (video_action.v1), SYSTEM_PROMPT, USER_TEXT."
+      "explanation": "Prompt text only: PROMPT (video_action.v3) and PROMPT_BOXES, the older v1 / v2 prompts for the offline test, and the text around the demonstrations."
     },
     {
       "id": "detector",
@@ -143,14 +143,14 @@
       "label": "ObjectDetector",
       "sublabel": "perception/detector.py",
       "tag": "YOLOE",
-      "explanation": "The only module that imports Ultralytics. YOLOE with the text classes hand, cube, cylinder, rectangular block runs on the sampled frames of a call as one batch; draw_detections() draws the boxes on the frames the VLM gets; touched_object() picks the object a hand overlaps in most frames."
+      "explanation": "The only module that imports Ultralytics. YOLOE with words for the hand and the real objects (blue toy block, yellow peg, ...) runs on the sampled frames of a call as one batch, with a lower threshold for hands and one box per object; draw_detections() draws the boxes on frames; touched_object() picks the object a hand overlaps in most frames."
     },
     {
       "id": "yoloe_model",
       "type": "database",
       "label": "YOLOE weights",
       "sublabel": "models/yoloe/",
-      "explanation": "yoloe-26m-seg.pt (YOLOE_MODEL in server/config.py), loaded once when the server starts; the server exits with a message if it cannot be loaded."
+      "explanation": "yoloe-26l-seg.pt (YOLOE_MODEL in server/config.py), loaded once when the server starts; the server exits with a message if it cannot be loaded."
     },
     {
       "id": "gpu_monitor",
@@ -165,7 +165,28 @@
       "type": "external",
       "label": "vLLM",
       "sublabel": "Qwen3.5-9B on H100",
-      "explanation": "vLLM 0.35 on kiserver at 127.0.0.1:8020 (OpenAI-compatible API), started by hand with scripts/serve_vllm.sh: thinking off, every sent frame kept, per-request fps, processed logprobs."
+      "explanation": "vLLM 0.35 on kiserver at 127.0.0.1:8020 (OpenAI-compatible API), started by hand with scripts/serve_vllm.sh: thinking off, every sent frame kept, up to 8 videos per request, per-request fps, processed logprobs."
+    },
+    {
+      "id": "demo_store",
+      "type": "backend",
+      "label": "DemoStore",
+      "sublabel": "demos/store.py",
+      "explanation": "Demonstrations recorded with the laptop keys 1-5. DemoRecorder collects the frames between two key presses; save() writes the plain frames and clip.json; prompt_demos() returns DEMOS_PER_LABEL recordings of each label, the middle window of each, sampled like the live video. tools/eval_demos.py uses the other recordings as test clips."
+    },
+    {
+      "id": "demo_clips",
+      "type": "database",
+      "label": "Recorded clips",
+      "sublabel": "data/demos/",
+      "explanation": "One folder per recording: data/demos/<label>/<time>/ with every camera frame as JPEG and clip.json (label, duration, zoom, frame ids, time stamps). Not in git."
+    },
+    {
+      "id": "zoom",
+      "type": "backend",
+      "label": "Zoom",
+      "sublabel": "station/zoom.py",
+      "explanation": "Digital zoom on the laptop: crops the 1280x720 camera image around a center and scales it to 640x480. Level and center go with every frame, so the server notices a change."
     },
     {
       "id": "reservoir",
@@ -190,8 +211,8 @@
     },
     {
       "kind": "region",
-      "label": "kiserver: assembly_assistant.server + evaluation + perception",
-      "wraps": ["video_server", "motion", "sampler", "smoother", "videovlm", "prompts", "log", "reservoir", "report", "detector", "yoloe_model", "gpu_monitor"]
+      "label": "kiserver: assembly_assistant.server + evaluation + perception + demos",
+      "wraps": ["video_server", "motion", "sampler", "smoother", "videovlm", "prompts", "log", "reservoir", "report", "detector", "yoloe_model", "gpu_monitor", "demo_store", "demo_clips"]
     }
   ],
   "connections": [
@@ -205,7 +226,7 @@
     { "id": "text", "from": "panels", "to": "overlays", "label": "draw_text" },
     { "id": "show", "from": "app", "to": "window", "label": "annotated image", "variant": "emphasis" },
     { "id": "quit", "from": "window", "to": "app", "label": "q / close", "variant": "dashed" },
-    { "id": "vc-frames", "from": "camera", "to": "video_client", "label": "640x480 frames", "variant": "emphasis" },
+    { "id": "vc-frames", "from": "camera", "to": "video_client", "label": "1280x720 frames", "variant": "emphasis" },
     { "id": "vc-wire", "from": "video_client", "to": "wire", "label": "pack_frame" },
     { "id": "vc-upload", "from": "video_client", "to": "video_server", "label": "JPEG via SSH tunnel", "variant": "emphasis" },
     { "id": "vs-results", "from": "video_server", "to": "video_client", "label": "display, sample, boxes, gpu", "variant": "emphasis" },
@@ -223,10 +244,13 @@
     { "id": "vs-reservoir", "from": "video_server", "to": "reservoir", "label": "offer" },
     { "id": "vs-report", "from": "video_server", "to": "report", "label": "at disconnect" },
     { "id": "vlm-report", "from": "videovlm", "to": "report", "label": "ablation answers" },
-    { "id": "vs-detector", "from": "video_server", "to": "detector", "label": "detect + draw", "variant": "emphasis" },
+    { "id": "vs-detector", "from": "video_server", "to": "detector", "label": "detect", "variant": "emphasis" },
     { "id": "load-yoloe", "from": "yoloe_model", "to": "detector", "label": "load at start" },
     { "id": "vs-gpu", "from": "video_server", "to": "gpu_monitor", "label": "read every 1 s" },
     { "id": "gpu-metrics", "from": "gpu_monitor", "to": "vllm", "label": "/metrics KV cache", "variant": "dashed" },
-    { "id": "vc-overlays", "from": "video_client", "to": "overlays", "label": "draw_boxes" }
+    { "id": "vc-overlays", "from": "video_client", "to": "overlays", "label": "draw_boxes" },
+    { "id": "vc-zoom", "from": "video_client", "to": "zoom", "label": "apply" },
+    { "id": "vs-demos", "from": "video_server", "to": "demo_store", "label": "save, prompt_demos" },
+    { "id": "demos-clips", "from": "demo_store", "to": "demo_clips", "label": "frames + label" }
   ]
 }

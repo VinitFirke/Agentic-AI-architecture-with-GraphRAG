@@ -2,8 +2,9 @@
 
 One diagram per part of the package: one per subpackage (server, station), and the
 modules directly in the package (wire.py) join TOP_LEVEL_PART. One diagram for all
-code does not fit: Archify allows 13 rows of 3 boxes. A box of another part that a
-part uses is drawn in a last row, marked "other UML", without its members.
+code does not fit: Archify allows 13 rows of 3 boxes. SPLIT_PARTS divides a subpackage
+that is too big. A box of another part that a part uses is drawn in a last row, marked
+"other UML", without its members.
 
 The code is parsed with `ast`, never imported, so no project dependency
 (RealSense, MediaPipe, OpenCV) has to be installed.
@@ -33,6 +34,8 @@ CONSTANT = re.compile(r"^_?[A-Z][A-Z0-9_]*$")
 NO_PACKAGE_EXIT = 3
 TOO_BIG_EXIT = 1
 TOP_LEVEL_PART = "station"  # modules directly in the package (wire.py) join this part
+# Modules of a subpackage that is too big for one diagram -> their own part
+SPLIT_PARTS = {"server.vlm": "vlm", "server.prompts": "vlm"}
 
 
 class TooManyRows(ValueError):
@@ -277,6 +280,9 @@ def relationships(modules: list[Module]) -> list[dict]:
 
 def part_of(module: Module) -> str:
     parts = module.dotted.split(".")
+    split = SPLIT_PARTS.get(".".join(parts[1:]))
+    if split:
+        return split
     return parts[1] if len(parts) > 2 else TOP_LEVEL_PART
 
 

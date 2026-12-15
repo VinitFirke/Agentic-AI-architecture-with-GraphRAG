@@ -1,4 +1,4 @@
-"""Evaluation report (features 07, 08): sampled actions, their frames, confidence, frame
+"""Evaluation report (features 07-09): sampled actions, their frames, confidence, frame
 ablation (one frame pair dropped at a time) and the VLM call latency p50 / p99 of each action.
 
 Built on kiserver when the laptop disconnects: logs/eval_<time>/report.md + one grid image per
@@ -11,7 +11,7 @@ import math
 import statistics
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import cv2
@@ -20,7 +20,7 @@ import numpy as np
 from assembly_assistant.server import config
 from assembly_assistant.server.sampler import Frame
 from assembly_assistant.server.smoother import ACTIONS, Segment
-from assembly_assistant.server.vlm import ACTION_LABELS, VideoVLM
+from assembly_assistant.server.vlm import ACTION_LABELS, Demo, VideoVLM
 
 RED = (40, 40, 230)  # BGR
 CAPTION_HEIGHT = 46
@@ -33,8 +33,10 @@ class Sample:
     fps: int
     window_s: int
     deciding: dict  # VlmCall.as_dict() of the deciding call, plus call_id
-    majority: list[dict]  # voting calls with this label: call_id, action, confidence, voted
-    detector: bool = False  # feature 08: frames have detector boxes, prompt v2
+    majority: list[dict]  # the calls that decided: call_id, action, confidence, voted
+    detector: bool = False  # feature 08: YOLOE was on
+    boxes: bool = False  # the frames have detector boxes, boxes prompt (BOXES_FOR_VLM)
+    demos: list[Demo] = field(default_factory=list)  # feature 09: demonstrations in the prompt
 
 
 def build_report(
@@ -81,12 +83,12 @@ def ablate(vlm: VideoVLM, sample: Sample) -> dict:
     """
     label = sample.segment.action
     jpegs = [frame.jpeg for frame in sample.frames]
-    baseline = vlm.classify_clip(jpegs, sample.fps, sample.detector)
+    baseline = vlm.classify_clip(jpegs, sample.fps, sample.boxes, sample.demos)
     base = label_prob(baseline.as_dict(), label)
     pairs = []
     for pair in range(len(jpegs) // 2):
         kept = jpegs[: 2 * pair] + jpegs[2 * pair + 2 :]
-        call = vlm.classify_clip(kept, sample.fps, sample.detector)
+        call = vlm.classify_clip(kept, sample.fps, sample.boxes, sample.demos)
         prob = label_prob(call.as_dict(), label)
         drop = None if prob is None or base is None else round(base - prob, 4)
         frames = (2 * pair + 1, 2 * pair + 2)
@@ -222,7 +224,8 @@ def markdown(
     calls: list[dict],
     info: dict,
 ) -> str:
-    threshold = config.MIN_ACTION_CONFIDENCE
+    mean_rule = config.DECISION_RULE == "mean"
+    threshold = config.MEAN_THRESHOLD if mean_rule else config.MIN_ACTION_CONFIDENCE
     started, ended = info["started"], info["ended"]
     sampling = sorted({(c["sample_fps"], c["window_s"]) for c in calls})
     sampling_text = ", ".join(f"{fps} fps × {w} s" for fps, w in sampling) or "no calls"
@@ -247,21 +250,34 @@ def markdown(
     add(f"| Session | {clock(started)} → {clock(ended)} ({(ended - started) / 60:.1f} min) |")
     add(f"| Model | {info['model']} (vLLM {info.get('vllm_version')}) |")
     add(
-        f"| Prompt | {info['prompt_version']} (detector off), "
-        f"{info.get('prompt_version_boxes', '–')} (detector on) |"
+        f"| Prompt | {info['prompt_version']} (plain frames), "
+        f"{info.get('prompt_version_boxes', '–')} (frames with boxes) |"
     )
     with_detector = sum(1 for c in calls if c.get("detector"))
     add(
         f"| Detector | {info.get('detector_model', '–')} (YOLOE): on for {with_detector} of "
-        f"{len(calls)} calls. On = boxes drawn on the frames, the object from the detector, the "
-        "VLM names only the action |"
+        f"{len(calls)} calls, something found in {sum(1 for c in calls if c.get('found'))}. "
+        "The object comes from the detector; the boxes are "
+        f"{'' if config.BOXES_FOR_VLM else 'not '}drawn on the frames of the VLM |"
+    )
+    with_demos = sum(1 for c in calls if c.get("demos"))
+    add(
+        f"| Demonstrations | recorded example videos in the prompt for {with_demos} of "
+        f"{len(calls)} calls (no fine-tuning) |"
     )
     add(f"| Code | git {info['git']} |")
     add(f"| VLM input | {sampling_text} (frames per call = fps × window) |")
-    add(
-        f"| Label rule | majority of the last {config.SMOOTH_CALLS} voting calls; action answers "
-        f"below {pct(threshold)} do not vote; `none` always votes |"
-    )
+    if mean_rule:
+        rule_text = (
+            f"mean probability of each label over the last {config.SMOOTH_CALLS} calls (at least "
+            f"{config.MEAN_MIN_CALLS}); the best label is shown from {pct(threshold)}"
+        )
+    else:
+        rule_text = (
+            f"majority of the last {config.SMOOTH_CALLS} voting calls; action answers below "
+            f"{pct(threshold)} do not vote; `none` always votes"
+        )
+    add(f"| Label rule | {rule_text} |")
     add(
         f"| Sampling | stratified reservoir sampling, {config.SAMPLES_PER_LABEL} per label, "
         f"seed `{info['seed']}` |"
@@ -288,8 +304,8 @@ def markdown(
     add(
         "- **Grid image** = the frames of the **deciding call**: the call whose answer made the "
         "label appear on the screen. Oldest frame top left, newest (= *now*) bottom right; the "
-        "time is relative to the newest frame. When the detector was on, the frames show its "
-        "boxes, exactly as the model saw them."
+        "time is relative to the newest frame. The frames are exactly as the model saw "
+        "them (with detector boxes only if `BOXES_FOR_VLM` was on)."
     )
     add(
         "- **Confidence** = the model's probability of the label (first token of the label, "
@@ -315,12 +331,19 @@ def markdown(
     add("```mermaid")
     add("flowchart LR")
     add('    CAM["D435<br/>30 fps"] --> MOT["Motion check<br/>(pixel difference)"]')
-    add('    MOT -->|"motion on"| DET["YOLOE boxes<br/>(detector on)"]')
+    add('    MOT -->|"motion on"| DET["YOLOE: object name<br/>(detector on)"]')
     add('    DET --> VLM["VLM call<br/>fps × window frames<br/>as one video"]')
-    add(f'    VLM --> TH{{"action answer<br/>≥ {pct(threshold)}?"}}')
-    add('    TH -->|"no: ignored"| LOG["JSONL log"]')
-    add(f'    TH -->|"yes, or none"| MAJ["Majority of {config.SMOOTH_CALLS}"]')
-    add('    MAJ --> ACT["Action shown<br/>on screen"]')
+    add('    DEM["Recorded<br/>demonstrations"] --> VLM')
+    if mean_rule:
+        add(f'    VLM --> MEAN["Mean label probabilities<br/>of {config.SMOOTH_CALLS} calls"]')
+        add(f'    MEAN --> TH{{"best label<br/>≥ {pct(threshold)}?"}}')
+        add('    TH -->|"no"| STAY["Label stays"]')
+        add('    TH -->|"yes"| ACT["Action shown<br/>on screen"]')
+    else:
+        add(f'    VLM --> TH{{"action answer<br/>≥ {pct(threshold)}?"}}')
+        add('    TH -->|"no: ignored"| LOG["JSONL log"]')
+        add(f'    TH -->|"yes, or none"| MAJ["Majority of {config.SMOOTH_CALLS}"]')
+        add('    MAJ --> ACT["Action shown<br/>on screen"]')
     add(f'    ACT --> RES["Stratified reservoir<br/>{config.SAMPLES_PER_LABEL} per label"]')
     add('    RES --> ABL["Frame ablation<br/>one pair dropped per call"]')
     add('    ABL --> REP["This report"]')
@@ -368,7 +391,8 @@ def markdown(
     add("")
     add("### VLM answers (every call)")
     add("")
-    add(f"| Answer | Calls | Voted | Ignored (below {pct(threshold)}) | Mean confidence |")
+    ignored_text = "Ignored" if mean_rule else f"Ignored (below {pct(threshold)})"
+    add(f"| Answer | Calls | Voted | {ignored_text} | Mean confidence |")
     add("| --- | --- | --- | --- | --- |")
     live = [c for c in calls if not c["stale"]]
     for answer in [*ACTION_LABELS, "unknown", "error"]:
@@ -382,8 +406,8 @@ def markdown(
     if calls:
         add("")
         add(
-            f"{len(calls)} calls in total ({len(calls) - len(live)} ended after the motion "
-            "stopped and were not used)."
+            f"{len(calls)} calls in total ({len(calls) - len(live)} were not used: a long "
+            "pause or a zoom change came before their answer)."
         )
         add("")
         add("### Latency (every call)")
@@ -466,7 +490,7 @@ def markdown(
             text = " · ".join(f"{label} {pct(p)}" for label, p in ranked)
             add(f"Label probabilities of the deciding call #{sample.deciding['call_id']}: {text}")
             add("")
-        add("| Calls in the majority | Label | Confidence | Voted |")
+        add("| Calls that decided | Label | Confidence | Voted |")
         add("| --- | --- | --- | --- |")
         for call in sample.majority:
             tag = " (deciding)" if call["call_id"] == sample.deciding["call_id"] else ""

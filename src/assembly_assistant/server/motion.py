@@ -35,6 +35,14 @@ class MotionDetector:
         self._moving_run = 0
         self._last_moving_ms: float | None = None
 
+    def reset(self) -> None:
+        """Forget the last frame (zoom change): the next frame is compared with nothing."""
+        self.active = False
+        self.changed = 0.0
+        self._previous = None
+        self._moving_run = 0
+        self._last_moving_ms = None
+
     def _prepare(self, gray: np.ndarray) -> np.ndarray:
         if (gray.shape[1], gray.shape[0]) != self.size:
             gray = cv2.resize(gray, self.size, interpolation=cv2.INTER_AREA)
